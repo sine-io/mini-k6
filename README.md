@@ -2,7 +2,9 @@
 
 mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go 单机 HTTP 压测引擎。首版内置 GET 场景，所有虚拟用户（VU）共同完成指定的总迭代数。可独立运行 CLI，也可以在 Go 程序中调用 `engine.Run(ctx, opts)`。
 
-[Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.0) · [上游代码与许可证](NOTICE.md)
+[Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.1) · [上游代码与许可证](NOTICE.md)
+
+**MVP 1（v0.1.1）** 交付单机引擎及经过核验的 k6 源码复用修订。下一里程碑交付双节点分布式执行。[MVP 1 里程碑](https://github.com/sine-io/mini-k6/milestone/1) · [MVP 2 计划](docs/mvp-2.md)
 
 ## 构建与运行
 
