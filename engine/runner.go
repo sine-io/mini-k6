@@ -1,0 +1,225 @@
+package engine
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/sine-io/mini-k6/errext"
+	"github.com/sine-io/mini-k6/internal/lib/summary"
+	"github.com/sine-io/mini-k6/lib"
+	"github.com/sine-io/mini-k6/lib/netext"
+	"github.com/sine-io/mini-k6/lib/netext/httpext"
+	"github.com/sine-io/mini-k6/lib/types"
+	"github.com/sine-io/mini-k6/metrics"
+)
+
+// goRunner runs the single compiled HTTP GET scenario.
+type goRunner struct {
+	target   httpext.URL
+	pre      *lib.TestPreInitState
+	options  lib.Options
+	resolver netext.Resolver
+	buffers  *lib.BufferPool
+}
+
+var _ lib.Runner = (*goRunner)(nil)
+
+func newRunner(target string, pre *lib.TestPreInitState, opts lib.Options) (*goRunner, error) {
+	url, err := httpext.NewURL(target, target)
+	if err != nil {
+		return nil, err
+	}
+	dns := types.DefaultDNSConfig()
+	return &goRunner{
+		target:   url,
+		pre:      pre,
+		options:  opts,
+		resolver: netext.NewResolver(net.LookupIP, 5*time.Minute, dns.Select.DNSSelect, dns.Policy.DNSPolicy),
+		buffers:  lib.NewBufferPool(),
+	}, nil
+}
+
+func (r *goRunner) NewVU(
+	ctx context.Context, id, globalID uint64, out chan<- metrics.SampleContainer,
+) (lib.InitializedVU, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialer := netext.NewDialer(net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}, r.resolver)
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         dialer.DialContext,
+		ForceAttemptHTTP2:   true,
+		DisableCompression:  true,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, Renegotiation: tls.RenegotiateFreelyAsClient},
+		MaxIdleConns:        int(r.options.Batch.Int64),
+		MaxIdleConnsPerHost: int(r.options.BatchPerHost.Int64),
+		DisableKeepAlives:   r.options.NoConnectionReuse.Bool,
+	}
+	runTags := r.pre.Registry.RootTagSet().WithTagsFromMap(r.options.RunTags)
+	return &initializedVU{
+		target:    &r.target,
+		transport: transport,
+		dialer:    dialer,
+		runTags:   runTags,
+		state: &lib.State{
+			VUID:           id,
+			VUIDGlobal:     globalID,
+			Iteration:      -1,
+			Logger:         r.pre.Logger,
+			Options:        r.options,
+			Dialer:         dialer,
+			Transport:      transport,
+			BufferPool:     r.buffers,
+			Samples:        out,
+			BuiltinMetrics: r.pre.BuiltinMetrics,
+			Tags:           lib.NewVUStateTags(runTags),
+		},
+	}, nil
+}
+
+// The built-in scenario has no setup data, archive or custom summary.
+func (*goRunner) MakeArchive() *lib.Archive                                      { return nil }
+func (*goRunner) Setup(context.Context, chan<- metrics.SampleContainer) error    { return nil }
+func (*goRunner) Teardown(context.Context, chan<- metrics.SampleContainer) error { return nil }
+func (*goRunner) GetSetupData() []byte                                           { return nil }
+func (*goRunner) SetSetupData([]byte)                                            {}
+func (*goRunner) IsExecutable(fn string) bool                                    { return fn == "default" }
+func (r *goRunner) GetOptions() lib.Options                                      { return r.options }
+func (r *goRunner) SetOptions(options lib.Options) error {
+	r.options = options
+	return nil
+}
+
+func (*goRunner) HandleSummary(
+	context.Context, *lib.LegacySummary, *summary.Summary, summary.Meta,
+) (map[string]io.Reader, error) {
+	return nil, nil
+}
+
+type initializedVU struct {
+	state     *lib.State
+	target    *httpext.URL
+	transport *http.Transport
+	dialer    *netext.Dialer
+	runTags   *metrics.TagSet
+}
+
+func (v *initializedVU) GetID() uint64 { return v.state.VUID }
+
+func (v *initializedVU) Activate(params *lib.VUActivationParams) lib.ActiveVU {
+	a := &activeVU{initializedVU: v, params: params}
+	v.state.Tags.Modify(func(t *metrics.TagsAndMeta) {
+		*t = metrics.TagsAndMeta{Tags: v.runTags.WithTagsFromMap(params.Tags)}
+		enabled := v.state.Options.SystemTags
+		t.SetSystemTagOrMetaIfEnabled(enabled, metrics.TagScenario, params.Scenario)
+		t.SetSystemTagOrMetaIfEnabled(enabled, metrics.TagGroup, lib.RootGroupPath)
+		t.SetSystemTagOrMetaIfEnabled(enabled, metrics.TagVU, strconv.FormatUint(v.GetID(), 10))
+	})
+	v.state.GetScenarioVUIter = func() uint64 { return uint64(v.state.Iteration) }
+	v.state.GetScenarioLocalVUIter = func() uint64 { return a.localIteration }
+	v.state.GetScenarioGlobalVUIter = func() uint64 { return a.globalIteration }
+	context.AfterFunc(params.RunContext, func() {
+		// Return the VU after its last request and all associated samples have finished.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		v.transport.CloseIdleConnections()
+		if params.DeactivateCallback != nil {
+			params.DeactivateCallback(v)
+		}
+	})
+	return a
+}
+
+type activeVU struct {
+	*initializedVU
+	params          *lib.VUActivationParams
+	mu              sync.Mutex
+	localIteration  uint64
+	globalIteration uint64
+}
+
+func (v *activeVU) RunOnce() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	ctx := v.params.RunContext
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := v.state
+	s.Iteration++
+	if next := v.params.GetNextIterationCounters; next != nil {
+		v.localIteration, v.globalIteration = next()
+	}
+	if s.Options.SystemTags.Has(metrics.TagIter) {
+		s.Tags.Modify(func(tags *metrics.TagsAndMeta) {
+			tags.SetSystemTagOrMeta(metrics.TagIter, strconv.FormatInt(s.Iteration, 10))
+		})
+	}
+	if s.CookieJar == nil || !s.Options.NoCookiesReset.Bool {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			return err
+		}
+		s.CookieJar = jar
+	}
+
+	start := time.Now()
+	tags := s.Tags.GetCurrentValues()
+	err := v.get(ctx, tags)
+	end := time.Now()
+	cancelErr := ctx.Err()
+	s.Samples <- v.dialer.IOSamples(end, tags, s.BuiltinMetrics)
+	if cancelErr != nil {
+		return cancelErr
+	}
+	if err != nil {
+		// Ordinary network failures are measured by httpext and return a response.
+		// An adapter error means this iteration could not be executed as specified.
+		return &errext.InterruptError{Reason: "HTTP scenario: " + err.Error()}
+	}
+	s.Samples <- metrics.Samples{
+		{
+			TimeSeries: metrics.TimeSeries{Metric: s.BuiltinMetrics.Iterations, Tags: tags.Tags},
+			Time:       end,
+			Metadata:   tags.Metadata,
+			Value:      1,
+		},
+		{
+			TimeSeries: metrics.TimeSeries{Metric: s.BuiltinMetrics.IterationDuration, Tags: tags.Tags},
+			Time:       end,
+			Metadata:   tags.Metadata,
+			Value:      metrics.D(end.Sub(start)),
+		},
+	}
+	return nil
+}
+
+func (v *initializedVU) get(ctx context.Context, tags metrics.TagsAndMeta) error {
+	s := v.state
+	req := &http.Request{Method: http.MethodGet, URL: v.target.GetURL(), Header: make(http.Header)}
+	req.Header.Set("User-Agent", s.Options.UserAgent.String)
+	httpext.SetRequestCookies(req, s.CookieJar, nil)
+	responseType := httpext.ResponseTypeText
+	if s.Options.DiscardResponseBodies.Bool {
+		responseType = httpext.ResponseTypeNone
+	}
+	_, err := httpext.MakeRequest(ctx, s, &httpext.ParsedHTTPRequest{
+		Req:              req,
+		URL:              v.target,
+		Timeout:          60 * time.Second,
+		Redirects:        s.Options.MaxRedirects,
+		ActiveJar:        s.CookieJar,
+		ResponseType:     responseType,
+		TagsAndMeta:      tags,
+		ResponseCallback: func(status int) bool { return status >= 200 && status < 400 },
+	})
+	return err
+}

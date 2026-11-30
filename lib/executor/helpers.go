@@ -1,0 +1,159 @@
+package executor
+
+import (
+	"context"
+	"time"
+
+	"github.com/sirupsen/logrus"
+
+	"github.com/sine-io/mini-k6/errext"
+	"github.com/sine-io/mini-k6/internal/execution"
+	"github.com/sine-io/mini-k6/internal/ui/pb"
+	"github.com/sine-io/mini-k6/lib"
+)
+
+// handleInterrupt returns true if err is InterruptError and if so it
+// cancels the executor context passed with ctx.
+func handleInterrupt(ctx context.Context, err error) bool {
+	if err != nil {
+		if errext.IsInterruptError(err) {
+			execution.AbortTestRun(ctx, err)
+			return true
+		}
+	}
+	return false
+}
+
+// getIterationRunner is a helper function that returns an iteration executor
+// closure. It takes care of updating the execution state statistics and
+// warning messages. And returns whether a full iteration was finished or not
+//
+// TODO: emit the end-of-test iteration metrics here (https://github.com/k6io/k6/issues/1250)
+func getIterationRunner(
+	executionState *lib.ExecutionState, logger *logrus.Entry,
+) func(context.Context, lib.ActiveVU) bool {
+	return func(ctx context.Context, vu lib.ActiveVU) bool {
+		err := vu.RunOnce()
+
+		// TODO: track (non-ramp-down) errors from script iterations as a metric,
+		// and have a default threshold that will abort the script when the error
+		// rate exceeds a certain percentage
+
+		select {
+		case <-ctx.Done():
+			// Don't log errors or emit iterations metrics from cancelled iterations
+			executionState.AddInterruptedIterations(1)
+			return false
+		default:
+			if err != nil {
+				if handleInterrupt(ctx, err) {
+					executionState.AddInterruptedIterations(1)
+					return false
+				}
+
+				// TODO don't count this as a full iteration?
+				errText, fields := errext.Format(err)
+				logger.WithFields(logrus.Fields(fields)).Error(errText)
+				// TODO: investigate context cancelled errors
+			}
+
+			// TODO: move emission of end-of-iteration metrics here?
+			executionState.AddFullIterations(1)
+			return true
+		}
+	}
+}
+
+// getDurationContexts is used to create sub-contexts that can restrict an
+// executor to only run for its allotted time.
+//
+// If the executor doesn't have a graceful stop period for iterations, then
+// both returned sub-contexts will be the same one, with a timeout equal to
+// the supplied regular executor duration.
+//
+// But if a graceful stop is enabled, then the first returned context (and the
+// cancel func) will be for the "outer" sub-context. Its timeout will include
+// both the regular duration and the specified graceful stop period. The second
+// context will be a sub-context of the first one and its timeout will include
+// only the regular duration.
+//
+// In either case, the usage of these contexts should be like this:
+//   - As long as the regDurationCtx isn't done, new iterations can be started.
+//   - After regDurationCtx is done, no new iterations should be started; every
+//     VU that finishes an iteration from now on can be returned to the buffer
+//     pool in the ExecutionState struct.
+//   - After maxDurationCtx is done, any VUs with iterations will be
+//     interrupted by the context's closing and will be returned to the buffer.
+//   - If you want to interrupt the execution of all VUs prematurely (e.g. there
+//     was an error or something like that), trigger maxDurationCancel().
+//   - If the whole test is aborted, the parent context will be cancelled, so
+//     that will also cancel these contexts, thus the "general abort" case is
+//     handled transparently.
+func getDurationContexts(parentCtx context.Context, regularDuration, gracefulStop time.Duration) (
+	startTime time.Time,
+	maxDurationCtx, regDurationCtx context.Context,
+	maxDurationCancel func(), regDurationCancel func(),
+) {
+	startTime = time.Now()
+	maxEndTime := startTime.Add(regularDuration + gracefulStop)
+
+	maxDurationCtx, maxDurationCancel = context.WithDeadline(parentCtx, maxEndTime)
+	if gracefulStop == 0 {
+		return startTime, maxDurationCtx, maxDurationCtx, maxDurationCancel, maxDurationCancel
+	}
+	regDurationCtx, regDurationCancel = context.WithDeadline(maxDurationCtx, startTime.Add(regularDuration))
+	return startTime, maxDurationCtx, regDurationCtx, maxDurationCancel, regDurationCancel
+}
+
+// trackProgress is a helper function that monitors certain end-events in an
+// executor and updates its progressbar accordingly.
+func trackProgress(
+	parentCtx, maxDurationCtx, regDurationCtx context.Context,
+	exec lib.Executor, snapshot func() (float64, []string),
+) {
+	progressBar := exec.GetProgress()
+	logger := exec.GetLogger()
+
+	<-regDurationCtx.Done() // Wait for the regular context to be over
+	gracefulStop := exec.GetConfig().GetGracefulStop()
+	if parentCtx.Err() == nil && gracefulStop > 0 {
+		p, right := snapshot()
+		logger.WithField("gracefulStop", gracefulStop).Debug(
+			"Regular duration is done, waiting for iterations to gracefully finish",
+		)
+		progressBar.Modify(
+			pb.WithStatus(pb.Stopping),
+			pb.WithConstProgress(p, right...),
+		)
+	}
+
+	<-maxDurationCtx.Done()
+	p, right := snapshot()
+	constProg := pb.WithConstProgress(p, right...)
+	select {
+	case <-parentCtx.Done():
+		progressBar.Modify(pb.WithStatus(pb.Interrupted), constProg)
+	default:
+		status := pb.WithStatus(pb.Done)
+		if p < 1 {
+			status = pb.WithStatus(pb.Interrupted)
+		}
+		progressBar.Modify(status, constProg)
+	}
+}
+
+// TODO: Refactor this, maybe move all scenario things to an embedded struct?
+func getVUActivationParams(
+	ctx context.Context, conf BaseConfig, deactivateCallback func(lib.InitializedVU),
+	nextIterationCounters func() (uint64, uint64),
+) *lib.VUActivationParams {
+	return &lib.VUActivationParams{
+		RunContext:               ctx,
+		Scenario:                 conf.Name,
+		Exec:                     conf.GetExec(),
+		Env:                      conf.GetEnv(),
+		Tags:                     conf.GetTags(),
+		DeactivateCallback:       deactivateCallback,
+		GetNextIterationCounters: nextIterationCounters,
+	}
+}

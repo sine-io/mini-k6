@@ -1,0 +1,61 @@
+package httpext
+
+import (
+	"context"
+	"sync/atomic"
+
+	"github.com/sine-io/mini-k6/lib"
+)
+
+// BatchParsedHTTPRequest extends the normal parsed HTTP request with a pointer
+// to a Response object, so that the batch goroutines can concurrently store the
+// responses they receive, without any locking.
+type BatchParsedHTTPRequest struct {
+	*ParsedHTTPRequest
+	Response *Response // this is modified by MakeBatchRequests()
+}
+
+// MakeBatchRequests concurrently makes multiple requests. It spawns
+// min(reqCount, globalLimit) goroutines that asynchronously process all
+// requests coming from the requests channel. Responses are recorded in the
+// pointers contained in each BatchParsedHTTPRequest object, so they need to be
+// pre-initialized. In addition, each processed request would emit either a nil
+// value, or an error, via the returned errors channel. The goroutines exit when
+// the requests channel is closed.
+func MakeBatchRequests(
+	ctx context.Context, state *lib.State,
+	requests []BatchParsedHTTPRequest,
+	reqCount, globalLimit, perHostLimit int,
+) <-chan error {
+	workers := min(reqCount, globalLimit)
+	result := make(chan error, reqCount)
+	perHostLimiter := lib.NewMultiSlotLimiter(perHostLimit)
+
+	makeRequest := func(req BatchParsedHTTPRequest) {
+		if hl := perHostLimiter.Slot(req.URL.GetURL().Host); hl != nil {
+			hl.Begin()
+			defer hl.End()
+		}
+
+		resp, err := MakeRequest(ctx, state, req.ParsedHTTPRequest)
+		if resp != nil {
+			*req.Response = *resp
+		}
+		result <- err
+	}
+
+	counter, i32reqCount := int32(-1), int32(reqCount) //nolint:gosec
+	for range workers {
+		go func() {
+			for {
+				reqNum := atomic.AddInt32(&counter, 1)
+				if reqNum >= i32reqCount {
+					return
+				}
+				makeRequest(requests[reqNum])
+			}
+		}()
+	}
+
+	return result
+}
