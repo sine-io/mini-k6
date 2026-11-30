@@ -10,9 +10,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/sine-io/mini-k6/engine"
+	"github.com/sine-io/mini-k6/metrics"
 )
 
 const usage = "usage: mini-k6 run --url URL [--vus N] [--iterations N]"
@@ -72,7 +72,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if summary.HTTPRequests > 0 {
 		rate := float64(summary.FailedRequests) / float64(summary.HTTPRequests)
-		p95 := float64(summary.HTTPDurationP95) / float64(time.Millisecond)
+		p95 := metrics.D(summary.HTTPDurationP95)
 		result.HTTPFailureRate = &rate
 		result.HTTPDurationP95MS = &p95
 	}

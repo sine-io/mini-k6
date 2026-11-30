@@ -18,8 +18,6 @@ import (
 
 const sharedIterationsType = "shared-iterations"
 
-const minDuration = time.Second
-
 func init() {
 	lib.RegisterExecutorConfigType(
 		sharedIterationsType,

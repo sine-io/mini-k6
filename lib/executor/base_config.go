@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/guregu/null.v3"
 
+	"github.com/sine-io/mini-k6/internal/lib/consts"
 	"github.com/sine-io/mini-k6/lib"
 	"github.com/sine-io/mini-k6/lib/types"
 )
@@ -107,7 +108,7 @@ func (bc BaseConfig) GetEnv() map[string]string {
 func (bc BaseConfig) GetExec() string {
 	exec := bc.Exec.ValueOrZero()
 	if exec == "" {
-		exec = "default"
+		exec = consts.DefaultFn
 	}
 	return exec
 }

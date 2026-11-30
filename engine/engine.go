@@ -129,22 +129,18 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 }
 
 func summarize(samples <-chan metrics.SampleContainer, builtin *metrics.BuiltinMetrics) Summary {
-	var summary Summary
-	durations := metrics.NewTrendSink()
 	for batch := range samples {
 		for _, s := range batch.GetSamples() {
 			switch s.Metric {
-			case builtin.Iterations:
-				summary.Iterations += int64(s.Value)
-			case builtin.HTTPReqs:
-				summary.HTTPRequests += int64(s.Value)
-			case builtin.HTTPReqFailed:
-				summary.FailedRequests += int64(s.Value)
-			case builtin.HTTPReqDuration:
-				durations.Add(s)
+			case builtin.Iterations, builtin.HTTPReqs, builtin.HTTPReqFailed, builtin.HTTPReqDuration:
+				s.Metric.Sink.Add(s)
 			}
 		}
 	}
-	summary.HTTPDurationP95 = metrics.ToD(durations.P(0.95))
-	return summary
+	return Summary{
+		Iterations:      int64(builtin.Iterations.Sink.(*metrics.CounterSink).Value),
+		HTTPRequests:    int64(builtin.HTTPReqs.Sink.(*metrics.CounterSink).Value),
+		FailedRequests:  builtin.HTTPReqFailed.Sink.(*metrics.RateSink).Trues,
+		HTTPDurationP95: metrics.ToD(builtin.HTTPReqDuration.Sink.(*metrics.TrendSink).P(0.95)),
+	}
 }

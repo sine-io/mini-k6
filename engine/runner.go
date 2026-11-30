@@ -8,10 +8,10 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/sine-io/mini-k6/errext"
+	"github.com/sine-io/mini-k6/internal/lib/consts"
 	"github.com/sine-io/mini-k6/internal/lib/summary"
 	"github.com/sine-io/mini-k6/lib"
 	"github.com/sine-io/mini-k6/lib/netext"
@@ -91,7 +91,7 @@ func (*goRunner) Setup(context.Context, chan<- metrics.SampleContainer) error   
 func (*goRunner) Teardown(context.Context, chan<- metrics.SampleContainer) error { return nil }
 func (*goRunner) GetSetupData() []byte                                           { return nil }
 func (*goRunner) SetSetupData([]byte)                                            {}
-func (*goRunner) IsExecutable(fn string) bool                                    { return fn == "default" }
+func (*goRunner) IsExecutable(fn string) bool                                    { return fn == consts.DefaultFn }
 func (r *goRunner) GetOptions() lib.Options                                      { return r.options }
 func (r *goRunner) SetOptions(options lib.Options) error {
 	r.options = options
@@ -115,7 +115,9 @@ type initializedVU struct {
 func (v *initializedVU) GetID() uint64 { return v.state.VUID }
 
 func (v *initializedVU) Activate(params *lib.VUActivationParams) lib.ActiveVU {
-	a := &activeVU{initializedVU: v, params: params}
+	a := &activeVU{
+		initializedVU: v, VUActivationParams: params, busy: make(chan struct{}, 1),
+	}
 	v.state.Tags.Modify(func(t *metrics.TagsAndMeta) {
 		*t = metrics.TagsAndMeta{Tags: v.runTags.WithTagsFromMap(params.Tags)}
 		enabled := v.state.Options.SystemTags
@@ -128,8 +130,7 @@ func (v *initializedVU) Activate(params *lib.VUActivationParams) lib.ActiveVU {
 	v.state.GetScenarioGlobalVUIter = func() uint64 { return a.globalIteration }
 	context.AfterFunc(params.RunContext, func() {
 		// Return the VU after its last request and all associated samples have finished.
-		a.mu.Lock()
-		defer a.mu.Unlock()
+		a.busy <- struct{}{}
 		v.transport.CloseIdleConnections()
 		if params.DeactivateCallback != nil {
 			params.DeactivateCallback(v)
@@ -140,23 +141,31 @@ func (v *initializedVU) Activate(params *lib.VUActivationParams) lib.ActiveVU {
 
 type activeVU struct {
 	*initializedVU
-	params          *lib.VUActivationParams
-	mu              sync.Mutex
+	*lib.VUActivationParams
+	busy            chan struct{}
 	localIteration  uint64
 	globalIteration uint64
 }
 
-func (v *activeVU) RunOnce() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	ctx := v.params.RunContext
+func (u *activeVU) RunOnce() error {
+	select {
+	case <-u.RunContext.Done():
+		return lib.ContextErr(u.RunContext) // we are done, return
+	case u.busy <- struct{}{}:
+		// nothing else can run now, and the VU cannot be deactivated
+	}
+	defer func() {
+		<-u.busy // unlock deactivation again
+	}()
+
+	ctx := u.RunContext
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s := v.state
+	s := u.state
 	s.Iteration++
-	if next := v.params.GetNextIterationCounters; next != nil {
-		v.localIteration, v.globalIteration = next()
+	if next := u.GetNextIterationCounters; next != nil {
+		u.localIteration, u.globalIteration = next()
 	}
 	if s.Options.SystemTags.Has(metrics.TagIter) {
 		s.Tags.Modify(func(tags *metrics.TagsAndMeta) {
@@ -173,10 +182,10 @@ func (v *activeVU) RunOnce() error {
 
 	start := time.Now()
 	tags := s.Tags.GetCurrentValues()
-	err := v.get(ctx, tags)
+	err := u.get(ctx, tags)
 	end := time.Now()
 	cancelErr := ctx.Err()
-	s.Samples <- v.dialer.IOSamples(end, tags, s.BuiltinMetrics)
+	s.Samples <- u.dialer.IOSamples(end, tags, s.BuiltinMetrics)
 	if cancelErr != nil {
 		return cancelErr
 	}
@@ -185,21 +194,34 @@ func (v *activeVU) RunOnce() error {
 		// An adapter error means this iteration could not be executed as specified.
 		return &errext.InterruptError{Reason: "HTTP scenario: " + err.Error()}
 	}
-	s.Samples <- metrics.Samples{
-		{
-			TimeSeries: metrics.TimeSeries{Metric: s.BuiltinMetrics.Iterations, Tags: tags.Tags},
-			Time:       end,
-			Metadata:   tags.Metadata,
-			Value:      1,
-		},
-		{
-			TimeSeries: metrics.TimeSeries{Metric: s.BuiltinMetrics.IterationDuration, Tags: tags.Tags},
-			Time:       end,
-			Metadata:   tags.Metadata,
-			Value:      metrics.D(end.Sub(start)),
-		},
-	}
+	s.Samples <- iterationSamples(start, end, tags, s.BuiltinMetrics)
 	return nil
+}
+
+// Extracted verbatim from k6 v2.4.0 internal/js/runner.go.
+func iterationSamples(
+	startTime, endTime time.Time, ctm metrics.TagsAndMeta, builtinMetrics *metrics.BuiltinMetrics,
+) metrics.Samples {
+	return metrics.Samples([]metrics.Sample{
+		{
+			TimeSeries: metrics.TimeSeries{
+				Metric: builtinMetrics.IterationDuration,
+				Tags:   ctm.Tags,
+			},
+			Time:     endTime,
+			Metadata: ctm.Metadata,
+			Value:    metrics.D(endTime.Sub(startTime)),
+		},
+		{
+			TimeSeries: metrics.TimeSeries{
+				Metric: builtinMetrics.Iterations,
+				Tags:   ctm.Tags,
+			},
+			Time:     endTime,
+			Metadata: ctm.Metadata,
+			Value:    1,
+		},
+	})
 }
 
 func (v *initializedVU) get(ctx context.Context, tags metrics.TagsAndMeta) error {
