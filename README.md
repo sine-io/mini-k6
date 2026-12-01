@@ -1,10 +1,10 @@
 # mini-k6
 
-mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go 单机 HTTP 压测引擎。首版内置 GET 场景，所有虚拟用户（VU）共同完成指定的总迭代数。可独立运行 CLI，也可以在 Go 程序中调用 `engine.Run(ctx, opts)`。
+mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。内置 GET 场景的虚拟用户（VU）共同完成指定的总迭代数。可运行单机 CLI，在 Go 程序中调用 `engine.Run(ctx, opts)`，或由 `sun` 把一次运行分给多个 `flowers` 节点。
 
 [Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.1) · [上游代码与许可证](NOTICE.md)
 
-**MVP 1（v0.1.1）** 交付单机引擎及经过核验的 k6 源码复用修订。下一里程碑交付双节点分布式执行。[MVP 1 里程碑](https://github.com/sine-io/mini-k6/milestone/1) · [MVP 2 计划](docs/mvp-2.md)
+**MVP 1（v0.1.1）** 已发布单机引擎。`main` 上的 **MVP 2** 可运行双节点分片，已在本机通过双进程联调，真实双机和性能验收见下文。[MVP 1 里程碑](https://github.com/sine-io/mini-k6/milestone/1) · [MVP 2 进度](docs/mvp-2.md)
 
 ## 构建与运行
 
@@ -32,10 +32,22 @@ go test ./...
 
 无请求样本时，失败率和 p95 均为 `null`。HTTP 失败会计入摘要，完成全部迭代后正常退出。Ctrl+C 会取消进行中的请求，收齐已经产生的样本，输出部分摘要。退出码分别为 0（完成）、1（运行失败）、2（参数错误）和 130（中断）。
 
+## 双节点执行
+
+分布式入口可独立构建。每台压力机常驻一个 `flowers`，目标 URL 和本机负载上限在节点启动时配置。两台节点完成初始化后，`sun` 放行并合并样本。管理员用 `sun run` 提交任务，以返回的 ID 调用 `sun status` 或 `sun cancel`。
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o sun ./cmd/sun
+CGO_ENABLED=0 go build -trimpath -o flowers ./cmd/flowers
+```
+
+报告的 `status` 表示执行结果，`complete` 表示声明的样本批次是否已收齐。两台节点均收尾成功时，主动取消的任务也可返回 `complete: true`。配置、启动、计数核对和异常演练的完整命令见[双节点验收](docs/distributed-acceptance.md)。
+
 ## 架构与验收
 
 | 项目文档 | 内容 |
 | --- | --- |
-| [压测平台架构](docs/platform-architecture.md) | 后续的中心端 sun、压力节点 flowers、负载分片、全局报告和异常终态 |
-| [压测引擎架构](docs/engine-architecture.md) | 首版单机组件、Go VU 生命周期、HTTP 与迭代采样、取消与收尾 |
+| [压测平台架构](docs/platform-architecture.md) | 中心端 sun、压力节点 flowers、双节点数据流及完整平台蓝图 |
+| [压测引擎架构](docs/engine-architecture.md) | Go VU 生命周期、原版执行分片、HTTP 与迭代采样、取消与收尾 |
+| [双节点功能验收](docs/distributed-acceptance.md) | 部署命令、服务端独立计数、失联演练和结果上报开销 |
 | [MVP 性能验收](docs/performance.md) | 对照原生 k6 的工作负载、测量方法、判定门槛和复测条件 |

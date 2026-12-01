@@ -2,6 +2,8 @@
 
 使用者向一个 `sun` 提交一次内置 HTTP GET 场景，两台机器各运行一个常驻 `flowers`，共同消费一份全局迭代预算。交付一个包含请求总数、失败率、全局 p95 和数据完整性状态的 CLI 报告。单机模式继续使用现有入口。[GitHub 里程碑与进度](https://github.com/sine-io/mini-k6/milestone/2)
 
+`main` 已接入执行分片、双节点控制和全局统计。双进程本地验收覆盖正常完成、主动取消和节点失联。第 4 项已交付验收服务、资源采集工具和操作步骤，正式验收需要独立压力机和目标服务。[验收步骤与本地结果](distributed-acceptance.md)
+
 ## 交付顺序与复用位置
 
 | 工作项 | 直接复用 | 需要接入的部分 | 验收 |
@@ -16,5 +18,5 @@
 ## 可复用代码的边界
 
 - **分片与统计用原版实现。** `GetIterations` 会按分配到的 VU 数调整每个分片的迭代预算。节点只上报本机摘要会丢失分布，所以在现有采样通道上取数。用一组分布明显不同的双节点样本验证全局 p95。
-- **跨机协调先核对已有实现。** 当前 k6 的 [local.Controller](../internal/execution/local/controller.go) 用于单机同步。社区项目 k6-fleet 已有可比对的 `Ready/Resume/Stop` 消息和失联测试；其代理通过标准输入输出收发消息并启动外部 k6 子进程。实现时逐项检查能直接保留的片段与测试，复用第三方代码时保留 MIT 许可和来源。常驻节点连接、任务幂等和完整性检查按本项目接口接入。[协议](https://github.com/Jwrede/k6-fleet/blob/302ff515a5d59de923429c6fa92e4d1bfad3225d/internal/proto/proto.go) · [代理](https://github.com/Jwrede/k6-fleet/blob/302ff515a5d59de923429c6fa92e4d1bfad3225d/internal/agent/agent.go) · [端到端测试](https://github.com/Jwrede/k6-fleet/blob/302ff515a5d59de923429c6fa92e4d1bfad3225d/internal/controller/fake_e2e_test.go)
+- **节点协调使用既有调度器生命周期。** 各节点以 k6 的 `local.Controller` 运行本地调度器，在 `Init` 与 `Run` 之间向 `sun` 确认就绪。跨进程轮询、节点租约与结果收齐检查由 `internal/fleet` 提供。调研过的 k6-fleet 代理使用标准输入输出并启动外部 k6 子进程，常驻纯 Go 节点通过 HTTPS 直接调用引擎。[k6 本地控制器](../internal/execution/local/controller.go) · [mini-k6 轮询与上报协议](../internal/fleet/protocol.go) · [k6-fleet 代理](https://github.com/Jwrede/k6-fleet/blob/302ff515a5d59de923429c6fa92e4d1bfad3225d/internal/agent/agent.go)
 - **每项引擎改动注明上游位置。** 直接调用现有函数，或迁入与 JS 无关的原函数。确需适配时在审查中说明依赖和语义差异，使用项目已有的来源核验脚本检查保留下来的上游文件。[源码来源说明](../NOTICE.md)

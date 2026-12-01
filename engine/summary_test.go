@@ -19,7 +19,7 @@ func TestSummaryHTTPDurationPercentile(t *testing.T) {
 		}
 	}
 	close(samples)
-	got := summarize(samples, builtin)
+	got := summarize(samples, builtin, nil)
 	if want := 95050 * time.Microsecond; got.HTTPDurationP95 != want {
 		t.Errorf("p95 = %v, want %v", got.HTTPDurationP95, want)
 	}

@@ -16,7 +16,9 @@ mini-k6 单机引擎包含 Grafana k6 及其贡献者的源码。基线为 k6 v2
 | 已发布的 mini-k6 v0.1.0 | 84 | 56 | 21 | 7 |
 | 本次复用修订 | 85 | 57 | 23 | 5 |
 
-表中逐一比较 `errext/`、`internal/`、`lib/`、`metrics/` 下保留的非测试 Go 文件与上游同路径文件。v0.1.0 另有 3 个本项目的生产文件（CLI、运行入口与汇总、Go Runner 与 VU）以及 4 个测试文件。文件数不代表执行时间占比或代码行占比。
+表中逐一比较 `errext/`、`internal/`（本项目的 `internal/fleet/` 除外）、`lib/`、`metrics/` 下保留的非测试 Go 文件与上游同路径文件。v0.1.0 另有 3 个本项目的生产文件（CLI、运行入口与汇总、Go Runner 与 VU）以及 4 个测试文件。
+
+双节点版本直接调用上述源码中的 `ExecutionSegment.Split`、`ExecutionTuple`、共享迭代执行器、调度器和指标 Sink。节点注册、启动同步、运行租约、跨进程样本传输与去重位于项目自有的 `internal/fleet/`。纯 Go 场景入口和采样批次适配位于 `engine/`。
 
 本次修订恢复了上游的 `base_config.go`、`shared_iterations.go` 和公共常量定义。共享迭代的工作分配、HTTP 传输与分阶段计时、指标的计数和百分位实现都直接使用 k6 源码。本地摘要调用各指标已有的 `CounterSink`、`RateSink` 和 `TrendSink`。Go Runner 从上游 JS Runner 提取了纯 Go 函数 `iterationSamples`，并沿用其 VU 执行与归还之间的通道互斥逻辑。场景入口、每个 VU 的网络状态装配、CLI 参数和 JSON 输出适配本项目的纯 Go 接口。[上游 Runner](https://github.com/grafana/k6/blob/dd9395906d48437a8d7ab53e309afa47ad8d67e0/internal/js/runner.go) · [上游指标聚合](https://github.com/grafana/k6/blob/dd9395906d48437a8d7ab53e309afa47ad8d67e0/metrics/sink.go)
 

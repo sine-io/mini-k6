@@ -50,16 +50,9 @@ func (o Options) k6Options() (lib.Options, error) {
 		}
 	}
 
-	// The scheduler allocates a buffered channel of two-word VU interfaces.
-	const vuSlotBytes = 2 * (strconv.IntSize / 8)
-	if o.VUs > math.MaxInt/vuSlotBytes {
-		return lib.Options{}, fmt.Errorf("%w: VU pool size overflows the platform address space", ErrInvalidOptions)
-	}
-	scenario := executor.NewSharedIterationsConfig(lib.DefaultScenarioName)
-	scenario.VUs = null.IntFrom(o.VUs)
-	scenario.Iterations = null.IntFrom(o.Iterations)
-	if err := errors.Join(scenario.Validate()...); err != nil {
-		return lib.Options{}, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+	scenario, err := sharedScenario(o.VUs, o.Iterations)
+	if err != nil {
+		return lib.Options{}, err
 	}
 	return lib.Options{
 		Scenarios:    lib.ScenarioConfigs{lib.DefaultScenarioName: scenario},
@@ -71,15 +64,46 @@ func (o Options) k6Options() (lib.Options, error) {
 	}, nil
 }
 
+func sharedScenario(vus, iterations int64) (executor.SharedIterationsConfig, error) {
+	// The scheduler allocates a buffered channel of two-word VU interfaces.
+	const vuSlotBytes = 2 * (strconv.IntSize / 8)
+	if vus > math.MaxInt/vuSlotBytes {
+		return executor.SharedIterationsConfig{}, fmt.Errorf("%w: VU pool size overflows the platform address space", ErrInvalidOptions)
+	}
+	scenario := executor.NewSharedIterationsConfig(lib.DefaultScenarioName)
+	scenario.VUs = null.IntFrom(vus)
+	scenario.Iterations = null.IntFrom(iterations)
+	if err := errors.Join(scenario.Validate()...); err != nil {
+		return executor.SharedIterationsConfig{}, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+	}
+	return scenario, nil
+}
+
 // Run executes the scenario and returns the observed metrics, including partial
 // results if ctx is canceled or the executor reaches its time limit.
 func Run(ctx context.Context, opts Options) (Summary, error) {
+	return run(ctx, opts, nil, nil, nil)
+}
+
+func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Context) error, observe func(Batch) error) (Summary, error) {
 	options, err := opts.k6Options()
 	if err != nil {
 		return Summary{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Summary{}, err
+	}
+
+	expected := opts.Iterations
+	if shard != nil {
+		segment, sequence, tuple, err := shard.parse(opts.VUs)
+		if err != nil {
+			return Summary{}, err
+		}
+		options.ExecutionSegment, options.ExecutionSegmentSequence = segment, sequence
+		options.MaxRedirects = null.IntFrom(0)
+		cfg := options.Scenarios[lib.DefaultScenarioName].(executor.SharedIterationsConfig)
+		expected = cfg.GetIterations(tuple)
 	}
 
 	registry := metrics.NewRegistry()
@@ -103,39 +127,57 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 	}
 
 	samples := make(chan metrics.SampleContainer, 1000)
-	result := make(chan Summary, 1)
-	go func() { result <- summarize(samples, pre.BuiltinMetrics) }()
-
 	runCtx, abort := execution.NewTestRunContext(ctx, pre.Logger)
 	defer abort(context.Canceled)
+	var stream *batchStream
+	if observe != nil {
+		stream = &batchStream{observe: observe, abort: abort, lastFlush: time.Now()}
+	}
+	result := make(chan Summary, 1)
+	go func() { result <- summarize(samples, pre.BuiltinMetrics, stream) }()
 	stopVUEmission, err := scheduler.Init(runCtx, samples)
 	if err == nil {
-		err = scheduler.Run(ctx, runCtx, samples)
+		if ready != nil {
+			err = ready(runCtx)
+		}
+		if err == nil {
+			err = scheduler.Run(ctx, runCtx, samples)
+		}
 		stopVUEmission()
 	}
 	// Init stops its own metric emitter on error. All producers have now exited.
 	close(samples)
 	summary := <-result
+	if stream != nil && stream.err != nil {
+		return summary, stream.err
+	}
 	if err != nil {
 		return summary, err
 	}
 	if err := ctx.Err(); err != nil {
 		return summary, err
 	}
-	if summary.Iterations != opts.Iterations {
-		return summary, fmt.Errorf("run incomplete: completed %d of %d iterations", summary.Iterations, opts.Iterations)
+	if summary.Iterations != expected {
+		return summary, fmt.Errorf("run incomplete: completed %d of %d iterations", summary.Iterations, expected)
 	}
 	return summary, nil
 }
 
-func summarize(samples <-chan metrics.SampleContainer, builtin *metrics.BuiltinMetrics) Summary {
+func summarize(samples <-chan metrics.SampleContainer, builtin *metrics.BuiltinMetrics, stream *batchStream) Summary {
 	for batch := range samples {
-		for _, s := range batch.GetSamples() {
+		values := batch.GetSamples()
+		for _, s := range values {
 			switch s.Metric {
 			case builtin.Iterations, builtin.HTTPReqs, builtin.HTTPReqFailed, builtin.HTTPReqDuration:
 				s.Metric.Sink.Add(s)
 			}
 		}
+		if stream != nil {
+			stream.add(values, builtin)
+		}
+	}
+	if stream != nil {
+		stream.flush()
 	}
 	return Summary{
 		Iterations:      int64(builtin.Iterations.Sink.(*metrics.CounterSink).Value),

@@ -19,7 +19,8 @@ read_upstream() {
 exact=0
 imports=0
 trimmed=0
-git ls-files -z --cached --others --exclude-standard -- errext internal lib metrics > "$tmp/files"
+# internal/fleet is mini-k6's cross-process controller and worker protocol.
+git ls-files -z --cached --others --exclude-standard -- errext internal lib metrics ':!internal/fleet/**' > "$tmp/files"
 while IFS= read -r -d '' path; do
     [[ $path == *.go && $path != *_test.go ]] || continue
     read_upstream "$path" > "$tmp/up"
