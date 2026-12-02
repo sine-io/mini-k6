@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -143,5 +144,26 @@ func TestEmptyShardAndEmptyTotals(t *testing.T) {
 	got := all.totals()
 	if got.FailureRate != nil || got.P95 != nil || got.Requests != 0 {
 		t.Fatalf("empty totals = %+v", got)
+	}
+}
+
+func TestBatchAcknowledgmentRequiresDurableWrite(t *testing.T) {
+	ledger := newStreamLedger(1)
+	var total aggregate
+	batch := engine.Batch{Iterations: 1, Requests: 1, RateSamples: 1, Durations: []float64{7}}
+	failure := errors.New("database write failed")
+	err := ledger.accept(1, batch, &total, func() error { return failure })
+	if !errors.Is(err, failure) || ledger.requests != 0 || total.totals().P95 != nil {
+		t.Fatalf("failed transaction changed metrics: %v %+v", err, total.totals())
+	}
+	writes := 0
+	for range 2 {
+		err := ledger.accept(1, batch, &total, func() error { writes++; return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 1 || total.totals().Requests != 1 {
+		t.Fatalf("writes=%d, totals=%+v", writes, total.totals())
 	}
 }

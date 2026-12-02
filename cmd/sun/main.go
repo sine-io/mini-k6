@@ -40,6 +40,17 @@ func run(ctx context.Context, args []string) error {
 	sun := flags.String("sun", "http://127.0.0.1:9080", "sun origin")
 	switch action {
 	case "run":
+		flags.Func("threshold", "global metric=expression (repeatable)", func(value string) error {
+			metric, expression, ok := strings.Cut(value, "=")
+			if !ok || metric == "" || expression == "" {
+				return errors.New("expected metric=expression")
+			}
+			if plan.Thresholds == nil {
+				plan.Thresholds = map[string][]string{}
+			}
+			plan.Thresholds[metric] = append(plan.Thresholds[metric], expression)
+			return nil
+		})
 		flags.StringVar(&nodes, "nodes", "", "comma-separated registered nodes")
 		flags.Int64Var(&plan.VUs, "vus", 1, "global VU count")
 		flags.Int64Var(&plan.Iterations, "iterations", 1, "global iterations")
@@ -71,6 +82,7 @@ func run(ctx context.Context, args []string) error {
 
 func serve(ctx context.Context, flags *flag.FlagSet, args []string) error {
 	listen := flags.String("listen", "127.0.0.1:9080", "control listen address")
+	dbPath := flags.String("db", "mini-k6.db", "SQLite run history path")
 	file := flags.String("credentials", "", "JSON with admin token and worker name/token map")
 	cert := flags.String("tls-cert", "", "PEM server certificate")
 	key := flags.String("tls-key", "", "PEM server private key")
@@ -112,22 +124,33 @@ func serve(ctx context.Context, flags *flag.FlagSet, args []string) error {
 		}
 		used[token] = true
 	}
-	server := http.Server{Addr: *listen, Handler: fleet.NewController(creds.Admin, creds.Workers, *lease),
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+	store, err := fleet.OpenStore(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	server := http.Server{Addr: *listen, Handler: fleet.NewPersistentController(creds.Admin, creds.Workers, *lease, store),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 	stopped := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-ctx.Done():
-			_ = server.Close()
+			drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := server.Shutdown(drain); err != nil {
+				_ = server.Close()
+			}
 		case <-stopped:
 		}
 	}()
-	defer close(stopped)
+	defer func() { close(stopped); <-shutdownDone }()
 	fmt.Fprintln(os.Stderr, "sun listening on", listener.Addr())
 	if *cert != "" {
 		err = server.ServeTLS(listener, *cert, *key)

@@ -4,11 +4,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 
 // Controller keeps one active run and the preceding run for reports and retried acknowledgments.
 type Controller struct {
+	store             *Store
 	mux               *http.ServeMux
 	admin             string
 	tokens            map[string]string
@@ -36,6 +39,8 @@ type registration struct {
 }
 
 type fleetRun struct {
+	createdAt        time.Time
+	rules            []thresholdRule
 	id               string
 	plan             Plan
 	nodes            map[string]*assignedNode
@@ -57,7 +62,11 @@ type assignedNode struct {
 }
 
 func NewController(admin string, workers map[string]string, lease time.Duration) *Controller {
-	c := &Controller{admin: admin, tokens: make(map[string]string), lease: lease, now: time.Now,
+	return NewPersistentController(admin, workers, lease, nil)
+}
+
+func NewPersistentController(admin string, workers map[string]string, lease time.Duration, store *Store) *Controller {
+	c := &Controller{store: store, admin: admin, tokens: make(map[string]string), lease: lease, now: time.Now,
 		members: make(map[string]registration), mux: http.NewServeMux()}
 	for node, token := range workers {
 		c.tokens[node] = token
@@ -68,10 +77,17 @@ func NewController(admin string, workers map[string]string, lease time.Duration)
 	c.mux.HandleFunc("POST /v1/runs", c.submit)
 	c.mux.HandleFunc("GET /v1/runs/{id}", c.report)
 	c.mux.HandleFunc("POST /v1/runs/{id}/cancel", c.report)
+	c.registerConsole()
 	return c
 }
 
-func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) { c.mux.ServeHTTP(w, r) }
+func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; connect-src 'self'")
+	c.mux.ServeHTTP(w, r)
+}
 
 func authorized(r *http.Request, token string) bool {
 	value, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -106,17 +122,33 @@ func workerEndpoint[T any](c *Controller, identity func(T) Identity, apply func(
 		}
 		c.mu.Lock()
 		now := c.now()
-		c.advance(now)
-		reply, err := apply(v, now)
-		c.advance(now)
+		var reply any
+		err := c.advance(now)
+		if err == nil {
+			reply, err = apply(v, now)
+		}
+		if err == nil {
+			err = c.advance(now)
+		}
 		c.mu.Unlock()
 		writeResponse(w, reply, err)
 	}
 }
 
+type storageError struct{ error }
+
 func writeResponse(w http.ResponseWriter, value any, err error) {
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		var failure storageError
+		switch {
+		case errors.As(err, &failure):
+			log.Printf("sun database: %v", err)
+			http.Error(w, "run database unavailable", http.StatusServiceUnavailable)
+		case errors.Is(err, sql.ErrNoRows):
+			http.Error(w, "unknown run", http.StatusNotFound)
+		default:
+			http.Error(w, err.Error(), http.StatusConflict)
+		}
 		return
 	}
 	if value == nil {
@@ -141,19 +173,26 @@ func (c *Controller) submit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid node set or workload", http.StatusBadRequest)
 		return
 	}
+	rules, err := compileThresholds(plan.Thresholds)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	c.mu.Lock()
 	now := c.now()
-	c.advance(now)
-	run, err := c.create(plan, now)
 	var report Report
-	if err == nil {
-		report = run.snapshot()
+	if err = c.advance(now); err == nil {
+		var run *fleetRun
+		run, err = c.create(plan, rules, now)
+		if err == nil {
+			report = run.snapshot()
+		}
 	}
 	c.mu.Unlock()
 	writeResponse(w, report, err)
 }
 
-func (c *Controller) create(plan Plan, now time.Time) (*fleetRun, error) {
+func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*fleetRun, error) {
 	if c.current != nil && !c.current.finished {
 		return nil, errors.New("a run is already active")
 	}
@@ -166,7 +205,7 @@ func (c *Controller) create(plan Plan, now time.Time) (*fleetRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	run := &fleetRun{id: rand.Text(), plan: plan, nodes: make(map[string]*assignedNode), status: "preparing"}
+	run := &fleetRun{createdAt: now.UTC(), rules: rules, id: rand.Text(), plan: plan, nodes: make(map[string]*assignedNode), status: "preparing"}
 	var target string
 	for i, name := range plan.Nodes {
 		m, ok := c.members[name]
@@ -184,6 +223,11 @@ func (c *Controller) create(plan Plan, now time.Time) (*fleetRun, error) {
 		}
 		run.nodes[name] = &assignedNode{session: m.session, shard: shard, expected: expected, ledger: newStreamLedger(expected)}
 	}
+	if c.store != nil {
+		if err := c.store.begin(plan, run.snapshot()); err != nil {
+			return nil, storageError{err}
+		}
+	}
 	c.previous, c.current = c.current, run
 	return run, nil
 }
@@ -194,21 +238,34 @@ func (c *Controller) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.mu.Lock()
-	now := c.now()
-	c.advance(now)
-	run := c.find(r.PathValue("id"))
-	if run == nil {
-		c.mu.Unlock()
-		http.NotFound(w, r)
-		return
-	}
-	if r.Method == http.MethodPost && !run.finished {
-		run.stop("canceled", now)
-		c.advance(now)
-	}
-	report := run.snapshot()
+	report, err := c.lookup(r.PathValue("id"), r.Method == http.MethodPost)
 	c.mu.Unlock()
-	writeResponse(w, report, nil)
+	writeResponse(w, report, err)
+}
+
+// Caller holds the controller lock so a live report and its transitions agree.
+func (c *Controller) lookup(id string, cancel bool) (Report, error) {
+	now := c.now()
+	if err := c.advance(now); err != nil {
+		return Report{}, err
+	}
+	if run := c.find(id); run != nil {
+		if cancel && !run.finished {
+			run.stop("canceled", now)
+			if err := c.advance(now); err != nil {
+				return Report{}, err
+			}
+		}
+		return run.snapshot(), nil
+	}
+	if c.store != nil {
+		report, err := c.store.report(id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Report{}, storageError{err}
+		}
+		return report, err
+	}
+	return Report{}, sql.ErrNoRows
 }
 
 func (c *Controller) find(id string) *fleetRun {
@@ -287,7 +344,7 @@ func (c *Controller) owner(id Identity) (*fleetRun, *assignedNode, error) {
 	return nil, nil, errors.New("unknown run or unassigned worker session")
 }
 
-func (c *Controller) batch(d Delivery, _ time.Time) (any, error) {
+func (c *Controller) batch(d Delivery, now time.Time) (any, error) {
 	run, s, err := c.owner(d.Identity)
 	if err != nil {
 		return nil, err
@@ -300,7 +357,14 @@ func (c *Controller) batch(d Delivery, _ time.Time) (any, error) {
 			return nil, errors.New("shard closed")
 		}
 	}
-	return nil, s.ledger.add(d.Seq, d.Batch, &run.all)
+	return nil, s.ledger.accept(d.Seq, d.Batch, &run.all, func() error {
+		if c.store != nil {
+			if err := c.store.add(run.id, d.Node, d.Seq, d.Batch, now.UTC()); err != nil {
+				return storageError{err}
+			}
+		}
+		return nil
+	})
 }
 
 func (c *Controller) end(v End, now time.Time) (any, error) {
@@ -324,10 +388,17 @@ func (c *Controller) end(v End, now time.Time) (any, error) {
 	if v.Status == "completed" && !s.started {
 		return nil, errors.New("shard has not started")
 	}
+	previous := *s
 	if err := s.ledger.end(v.LastSeq); err != nil {
 		return nil, err
 	}
 	s.end, s.endedAt = &v, now
+	if c.store != nil {
+		if err := c.store.save(run.snapshot()); err != nil {
+			*s = previous
+			return nil, storageError{err}
+		}
+	}
 	if v.Status == "failed" || (v.Status == "canceled" && run.stopping == "") {
 		run.stop("failed", now)
 	}
@@ -345,10 +416,10 @@ func (run *fleetRun) stop(reason string, now time.Time) {
 
 // advance finalizes streams after their end records and stops surviving shards
 // after a lease loss. No network call or worker goroutine owns controller state.
-func (c *Controller) advance(now time.Time) {
+func (c *Controller) advance(now time.Time) error {
 	run := c.current
 	if run == nil || run.finished {
-		return
+		return nil
 	}
 	for name, s := range run.nodes {
 		if s.lost != "" {
@@ -382,21 +453,31 @@ func (c *Controller) advance(now time.Time) {
 	}
 	for _, s := range run.nodes {
 		if s.lost == "" && !s.ledger.complete() {
-			return
+			return nil
 		}
 	}
-	run.status, run.finished = run.stopping, true
+	prior := run.status
+	run.status = run.stopping
 	if run.status == "" {
 		run.status = "completed"
 	}
+	if c.store != nil {
+		if err := c.store.finish(run.snapshot()); err != nil {
+			run.status = prior
+			return storageError{err}
+		}
+	}
+	run.finished = true
+	return nil
 }
 
 func (run *fleetRun) snapshot() Report {
-	report := Report{ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals()}
+	report := Report{CreatedAt: run.createdAt, Plan: run.plan, ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals()}
 	for _, name := range run.plan.Nodes {
 		s := run.nodes[name]
-		n := NodeReport{Node: name, ExpectedIterations: s.expected, Complete: s.ledger.complete(), Status: "preparing"}
+		n := NodeReport{Iterations: s.ledger.iterations, Requests: s.ledger.requests, Node: name, ExpectedIterations: s.expected, Complete: s.ledger.complete(), Status: "preparing"}
 		if s.end != nil {
+			n.LastSeq = &s.end.LastSeq
 			n.StartedAt = s.end.StartedAt
 		}
 		switch {
@@ -416,5 +497,6 @@ func (run *fleetRun) snapshot() Report {
 		report.Nodes = append(report.Nodes, n)
 		report.Complete = report.Complete && n.Complete
 	}
+	report.Thresholds = evaluateThresholds(run.rules, &run.all, report.Status == "completed" && report.Complete)
 	return report
 }

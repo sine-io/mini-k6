@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>mini-k6 · 运行控制台</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="top-inner">
+    <div class="brand"><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span>mini-k6</div>
+    <span class="product">运行控制台</span>
+    <button id="logout" class="top-button" type="button" hidden>断开连接</button>
+  </div>
+</header>
+<main>
+  <section id="gate" class="login panel">
+    <h1>连接控制台</h1>
+    <p>使用 sun 的管理员令牌查看节点、发起运行和读取报告。</p>
+    <form id="login">
+      <label for="token">管理员令牌</label>
+      <div class="login-row">
+        <input id="token" type="password" autocomplete="current-password" required>
+        <button type="submit" class="primary">连接</button>
+      </div>
+    </form>
+    <p id="login-error" class="error" role="alert" hidden></p>
+  </section>
+  <noscript><p>请启用 JavaScript 以连接控制台。</p></noscript>
+  <div id="console" hidden>
+    <div class="heading">
+      <h1>运行管理</h1>
+      <div class="actions"><span id="sync" class="muted"></span><button type="button" id="refresh">刷新</button><button type="button" id="open-new" class="primary">新建运行</button></div>
+    </div>
+    <p id="notice" class="error" role="alert" hidden></p>
+    <section class="panel nodebar" aria-labelledby="node-title">
+      <h2 id="node-title">压力节点</h2>
+      <div id="nodes"></div>
+    </section>
+    <div class="workspace">
+      <section class="panel history">
+        <h2>运行历史</h2>
+        <div id="runs"></div>
+        <div class="pager"><button type="button" id="previous">上一页</button><span id="page"></span><button type="button" id="next">下一页</button></div>
+      </section>
+      <section class="panel detail" aria-labelledby="detail-title">
+        <div class="section-head"><h2 id="detail-title">运行详情</h2><span id="run-status"></span></div>
+        <p id="empty-detail" class="muted">选择一条运行记录查看详情。</p>
+        <div id="detail" hidden>
+          <div class="id" id="run-id"></div>
+          <p class="meta" id="run-meta"></p>
+          <div id="metrics" class="metrics"></div>
+          <h3>节点执行</h3>
+          <div class="table-wrap"><table><thead><tr><th scope="col">节点</th><th scope="col">状态</th><th scope="col">完成 / 分配迭代</th><th scope="col">结果</th></tr></thead><tbody id="shards"></tbody></table></div>
+          <h3>全局阈值</h3>
+          <div id="thresholds"></div>
+          <div class="report-actions">
+            <button type="button" id="view-report">查看 HTML 报告</button>
+            <button type="button" id="download-report">下载 HTML</button>
+            <button type="button" id="cancel-run" class="danger" hidden>取消运行</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+<dialog id="new-dialog" aria-labelledby="new-title">
+  <div class="section-head"><h2 id="new-title">新建运行</h2><button type="button" data-close="new-dialog" aria-label="关闭新建运行">关闭</button></div>
+  <form id="new-form">
+    <fieldset><legend>选择压力节点</legend><div id="node-options" class="node-options"></div></fieldset>
+    <div class="fields"><label>虚拟用户数（VU）<input id="vus" type="number" min="1" max="64" value="2" required></label><label>总迭代数<input id="iterations" type="number" min="1" max="1000000" value="100" required></label></div>
+    <fieldset><legend>全局阈值<span class="optional">可选</span></legend>
+      <label for="rate-threshold">请求失败率<span class="metric-unit">http_req_failed</span></label><input id="rate-threshold" placeholder="rate&lt;0.01" spellcheck="false">
+      <label for="p95-threshold">请求耗时（毫秒）<span class="metric-unit">http_req_duration</span></label><input id="p95-threshold" placeholder="p(95)&lt;200" spellcheck="false">
+    </fieldset>
+    <p id="form-error" class="error" role="alert" hidden></p>
+    <div class="dialog-actions"><button type="button" data-close="new-dialog">返回</button><button type="submit" class="primary">提交运行</button></div>
+  </form>
+</dialog>
+<dialog id="report-dialog" class="report-dialog" aria-labelledby="report-title">
+  <div class="section-head"><h2 id="report-title">HTML 报告</h2><button type="button" data-close="report-dialog">关闭</button></div>
+  <iframe id="preview" title="k6 官方 HTML 报告" sandbox="allow-scripts"></iframe>
+</dialog>
+</body>
+</html>

@@ -12,9 +12,10 @@ const MaxIterations = 1000000
 const MaxVUs = 64
 
 type Plan struct {
-	Nodes      []string `json:"nodes"`
-	VUs        int64    `json:"vus"`
-	Iterations int64    `json:"iterations"`
+	Thresholds map[string][]string `json:"thresholds,omitempty"`
+	Nodes      []string            `json:"nodes"`
+	VUs        int64               `json:"vus"`
+	Iterations int64               `json:"iterations"`
 }
 
 type Identity struct {
@@ -63,6 +64,9 @@ type Totals struct {
 }
 
 type NodeReport struct {
+	LastSeq            *int      `json:"last_seq,omitempty"` // declared by this shard when it ends
+	Iterations         int64     `json:"iterations"`
+	Requests           int64     `json:"http_reqs"`
 	StartedAt          time.Time `json:"started_at,omitzero"`
 	Node               string    `json:"node"`
 	Status             string    `json:"status"`
@@ -72,11 +76,14 @@ type NodeReport struct {
 }
 
 type Report struct {
-	ID       string       `json:"id"`
-	Status   string       `json:"status"`   // preparing, running, canceling, completed, canceled, failed, incomplete
-	Complete bool         `json:"complete"` // all shard streams ended and all declared batches arrived
-	Totals   Totals       `json:"totals"`
-	Nodes    []NodeReport `json:"nodes"`
+	CreatedAt  time.Time         `json:"created_at"`
+	Plan       Plan              `json:"plan"`
+	Thresholds []ThresholdResult `json:"thresholds,omitempty"`
+	ID         string            `json:"id"`
+	Status     string            `json:"status"`   // preparing, running, canceling, completed, canceled, failed, incomplete, interrupted
+	Complete   bool              `json:"complete"` // all shard streams ended and all declared batches arrived
+	Totals     Totals            `json:"totals"`
+	Nodes      []NodeReport      `json:"nodes"`
 }
 
 type WorkerConfig struct {

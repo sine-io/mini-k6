@@ -4,7 +4,7 @@ mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。内置 GET 
 
 [Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.1) · [上游代码与许可证](NOTICE.md)
 
-**MVP 1（v0.1.1）** 已发布单机引擎。`main` 上的 **MVP 2** 可运行双节点分片，已在本机通过双进程联调，真实双机和性能验收见下文。[MVP 1 里程碑](https://github.com/sine-io/mini-k6/milestone/1) · [MVP 2 进度](docs/mvp-2.md)
+已发布的 v0.1.1 提供单机引擎。当前 `main` 支持双节点执行、Web 控制台、SQLite 历史、全局阈值和离线 HTML 报告。真实双机和原生 k6 性能验收仍在跟踪。[MVP 3 使用说明](docs/mvp-3.md) · [双机验收进度](https://github.com/sine-io/mini-k6/issues/5)
 
 ## 构建与运行
 
@@ -42,6 +42,16 @@ CGO_ENABLED=0 go build -trimpath -o flowers ./cmd/flowers
 ```
 
 报告的 `status` 表示执行结果，`complete` 表示声明的样本批次是否已收齐。两台节点均收尾成功时，主动取消的任务也可返回 `complete: true`。配置、启动、计数核对和异常演练的完整命令见[双节点验收](docs/distributed-acceptance.md)。
+
+## Web 控制台与历史报告
+
+在本机启动控制端后访问 `http://127.0.0.1:9080/`，输入凭据文件中的管理员令牌。控制台可以选择在线节点、提交和取消任务、预览或下载报告。重启时指定同一个数据库文件，可以继续查询历史。
+
+```sh
+./sun serve --listen 127.0.0.1:9080 --credentials ./auth.json --db ./mini-k6.db
+```
+
+任务完成与阈值达标分别记录。设定 `rate<0.01` 后，100 个请求中出现 1 次失败，运行状态可以是 `completed`，该规则的结果为 `failed`。凭据格式、跨主机 TLS 配置和命令行阈值示例见 [MVP 3 使用说明](docs/mvp-3.md)。
 
 ## 架构与验收
 

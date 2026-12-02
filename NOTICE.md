@@ -37,3 +37,9 @@ git clone --depth 1 --branch v2.4.0 https://github.com/grafana/k6.git ../k6-v2.4
 ```
 
 核验脚本读取固定提交的 Git 对象，逐文件比较源码，并检查五个已审查差异的内容指纹、许可证和 `iterationSamples` 函数体。出现新的差异会返回非零退出码。新增引擎能力时先查固定版本中的现有入口和纯 Go 函数。直接复用受 JS 运行时或其他已裁组件限制时，在代码审查中注明上游位置及适配理由。修改上述五个文件时，同时更新差异说明和指纹。
+
+## MVP 3 的控制端依赖
+
+全局阈值调用仓库已保留的 k6 v2.4.0 `metrics.Thresholds`。离线报告使用该版本固定的 `github.com/grafana/xk6-dashboard-assets v0.1.2`，HTML 数据注入部分适配自 `internal/dashboard/report.go` 并保留原文件的署名。管理页面直接使用本项目的节点和运行 API。[上游报告实现](https://github.com/grafana/k6/blob/v2.4.0/internal/dashboard/report.go) · [报告前端及许可](https://github.com/grafana/xk6-dashboard-assets/tree/v0.1.2)
+
+`sun` 使用 `modernc.org/sqlite v1.64.0` 实现纯 Go 持久化。数据库驱动注册在控制端入口。[驱动及第三方许可清单](https://pkg.go.dev/modernc.org/sqlite@v1.64.0?tab=licenses)

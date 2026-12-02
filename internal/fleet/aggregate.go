@@ -35,6 +35,11 @@ func (l *streamLedger) budget() int64 {
 // Each nonempty batch consumes at least one request or one iteration, and
 // the distributed GET scenario makes at most one request per iteration.
 func (l *streamLedger) add(seq int, b engine.Batch, all *aggregate) error {
+	return l.accept(seq, b, all, nil)
+}
+
+// Persist a validated, previously unseen batch before acknowledging or applying it.
+func (l *streamLedger) accept(seq int, b engine.Batch, all *aggregate, persist func() error) error {
 	budget := l.budget()
 	if seq < 1 || int64(seq) > 2*budget || (l.ended && seq > l.last) {
 		return fmt.Errorf("unexpected batch sequence %d", seq)
@@ -60,6 +65,11 @@ func (l *streamLedger) add(seq int, b engine.Batch, all *aggregate) error {
 	if b.Iterations > budget-l.iterations || b.Requests > budget-l.requests ||
 		b.Iterations > MaxIterations-int64(all.iterations.Value) || b.Requests > MaxIterations-int64(all.requests.Value) {
 		return fmt.Errorf("batch %d exceeds run or shard budget", seq)
+	}
+	if persist != nil {
+		if err := persist(); err != nil {
+			return err
+		}
 	}
 	if l.batches == nil {
 		l.batches = make(map[int][sha256.Size]byte)
