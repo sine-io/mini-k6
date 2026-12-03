@@ -16,11 +16,11 @@ body { margin: 0; }
 .brandmark i:nth-child(2) { height: 70%; } .brandmark i:nth-child(3) { height: 100%; }
 .product { color: #c5d6d6; border-left: 1px solid #526d70; padding-left: 18px; font-size: 14px; }
 main { padding-top: 30px; padding-bottom: 48px; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button { cursor: pointer; background: white; color: var(--ink); font-size: 14px; border: 1px solid #b7c8c6; border-radius: 7px; min-height: 36px; padding: 6px 13px; }
 button:hover:enabled { background: #edf4f2; border-color: #628f88; }
 button:disabled { color: #6e8082; background: #f2f4f4; opacity: .72; cursor: default; }
-button:focus-visible, input:focus-visible, iframe:focus-visible { outline: 3px solid #1595be; outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, iframe:focus-visible { outline: 3px solid #1595be; outline-offset: 2px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: white; font-weight: 600; }
 button.primary:hover:enabled { background: #005c54; }
 button.primary:disabled { opacity: .6; }
@@ -78,7 +78,7 @@ th { font-weight: 550; color: var(--muted); background: #f4f7f6; white-space: no
 .login form { margin-top: 23px; }
 label, legend { font-size: 14px; font-weight: 570; }
 label { display: block; }
-input:not([type="checkbox"]) { width: 100%; border: 1px solid #aebfbd; min-height: 39px; border-radius: 6px; color: var(--ink); padding: 6px 9px; }
+input:not([type="checkbox"]), select { width: 100%; border: 1px solid #aebfbd; min-height: 39px; border-radius: 6px; color: var(--ink); background: white; padding: 6px 9px; }
 .login-row { margin-top: 7px; } .login-row button { flex: none; min-height: 39px; }
 dialog { color: var(--ink); width: min(490px,94vw); max-height: 90vh; overflow: auto; padding: 20px; }
 dialog::backdrop { background: #102a33a6; }
@@ -86,8 +86,9 @@ dialog fieldset { margin: 18px 0; padding: 0; border: 0; }
 fieldset legend { margin-bottom: 8px; padding: 0; }
 .node-options label { display: flex; align-items: center; gap: 4px; font-weight: 450; overflow-wrap: anywhere; }
 input[type=checkbox] { accent-color: var(--accent); }
-.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.fields input { margin-top: 6px; }
+.fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.fields input, .fields select { margin-top: 6px; }
+#capability-hint:not(:empty) { margin-top: 10px; }
 .optional, .metric-unit { margin-left: 8px; font-size: 11px; font-weight: 450; }
 fieldset label + input { margin: 5px 0 11px; }
 .dialog-actions { justify-content: end; margin-top: 14px; }

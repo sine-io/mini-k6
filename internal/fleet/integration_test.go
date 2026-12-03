@@ -49,7 +49,7 @@ func TestTwoWorkersCompleteAfterLostAcknowledgment(t *testing.T) {
 		t.Fatalf("final status: %+v", report)
 	}
 	for _, node := range report.Nodes {
-		if !node.Complete || node.ExpectedIterations != 50 {
+		if !node.Complete || node.ExpectedIterations == nil || *node.ExpectedIterations != 50 {
 			t.Fatalf("unexpected shard state: %+v", node)
 		}
 	}
@@ -61,6 +61,16 @@ func TestTwoWorkersCompleteAfterLostAcknowledgment(t *testing.T) {
 }
 
 func TestTwoWorkersCancelAndFlushPartialResults(t *testing.T) {
+	for _, plan := range []Plan{
+		{Nodes: []string{"a", "b"}, Executor: "shared-iterations", VUs: 2, Iterations: 100},
+		{Nodes: []string{"a", "b"}, Executor: "constant-vus", VUs: 2, Duration: "30s"},
+	} {
+		t.Run(plan.Executor, func(t *testing.T) { checkCancelAndFlush(t, plan) })
+	}
+}
+
+func checkCancelAndFlush(t *testing.T, plan Plan) {
+	t.Helper()
 	var requests atomic.Int64
 	blocked := make(chan struct{})
 	release := make(chan struct{})
@@ -81,7 +91,11 @@ func TestTwoWorkersCancelAndFlushPartialResults(t *testing.T) {
 	defer close(release)
 
 	fleet := startTestFleet(t, target.URL, nil)
-	id := fleet.submit(t, 2, 100)
+	var submitted Report
+	if err := fleet.admin.call(fleet.ctx, http.MethodPost, "/v1/runs", plan, &submitted); err != nil {
+		t.Fatal(err)
+	}
+	id := submitted.ID
 	select {
 	case <-blocked:
 	case <-fleet.ctx.Done():

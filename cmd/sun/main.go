@@ -52,8 +52,13 @@ func run(ctx context.Context, args []string) error {
 			return nil
 		})
 		flags.StringVar(&nodes, "nodes", "", "comma-separated registered nodes")
+		flags.StringVar(&plan.Executor, "executor", "", "load model: shared-iterations (default) or constant-vus")
+		flags.StringVar(&plan.Scenario, "scenario", "", "HTTP scenario configured on every selected worker (default: worker target)")
+		flags.StringVar(&plan.ScenarioVersion, "scenario-version", "", "required version of the named HTTP scenario")
 		flags.Int64Var(&plan.VUs, "vus", 1, "global VU count")
-		flags.Int64Var(&plan.Iterations, "iterations", 1, "global iterations")
+		flags.Int64Var(&plan.Iterations, "iterations", 1, "global iteration count for shared-iterations")
+		flags.StringVar(&plan.Duration, "duration", "", "constant-vus run duration, e.g. 30s or 2m")
+		flags.Int64Var(&plan.MaxIterations, "max-iterations", 0, "global iteration ceiling for constant-vus (default: coordinator selects)")
 	case "status", "cancel":
 		flags.StringVar(&id, "id", "", "run ID")
 	default:
@@ -66,6 +71,14 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("unexpected positional argument")
 	}
 	if action == "run" {
+		if plan.Executor == "constant-vus" {
+			var iterationsSet bool
+			flags.Visit(func(f *flag.Flag) { iterationsSet = iterationsSet || f.Name == "iterations" })
+			if iterationsSet {
+				return errors.New("--iterations applies to shared-iterations; use --duration with constant-vus")
+			}
+			plan.Iterations = 0
+		}
 		if nodes == "" {
 			return errors.New("--nodes is required")
 		}

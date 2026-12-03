@@ -1,6 +1,6 @@
 # mini-k6 压测引擎架构
 
-mini-k6 提供独立运行的 Go 二进制。内置 HTTP GET 场景随二进制编译，接收目标地址、虚拟用户数（VU）和总迭代数。场景逻辑用 Go 编写，负载调度、HTTP 分阶段计时和指标计算复用 k6 v2.4.0。单机 CLI 与分布式节点共用这条执行路径。
+mini-k6 提供独立运行的 Go 二进制。节点本地配置提供 HTTP 请求，计划指定虚拟用户数（VU）以及总迭代数或运行时长。场景逻辑用 Go 编写，负载调度、HTTP 分阶段计时和指标计算复用 k6 v2.4.0。单机 CLI 与分布式节点共用这条执行路径。
 
 ## 一次运行的数据流
 
@@ -11,9 +11,9 @@ mini-k6 提供独立运行的 Go 二进制。内置 HTTP GET 场景随二进制�
 
 ```mermaid
 flowchart TD
-    C["CLI 参数和内置 Go 场景"] --> E["单机引擎入口<br/>校验参数并创建本次运行的状态"]
-    E --> S["k6 调度器和执行器<br/>分配 VU 和迭代"]
-    S --> G["Go Runner 与每个 VU<br/>执行一次场景函数"]
+    C["CLI 或 flowers · 计划与本机 HTTP 场景"] --> E["单机引擎入口<br/>校验参数并创建本次运行的状态"]
+    E --> S["k6 调度器和执行器<br/>shared-iterations 或 constant-vus"]
+    S --> G["Go Runner 与每个 VU<br/>执行本机 GET 或 POST"]
     G --> H["HTTP 适配层<br/>调用 httpext.MakeRequest"]
     H <-->|HTTP 或 HTTPS| T["被测服务"]
     H -->|请求耗时与结果| M["本次运行的样本通道"]
@@ -25,10 +25,10 @@ flowchart TD
 
 </details>
 
-| 组件 | 首版职责 |
+| 组件 | 职责 |
 | --- | --- |
 | 单机引擎入口 | 为每次运行创建独立的指标注册表、内置指标、样本通道和本地执行控制器。先启动样本消费者，再初始化和运行调度器。 |
-| 调度器与执行器 | 复用 `internal/execution` 和 `lib/executor`。首个可重复验收的负载模型是 `shared-iterations`，所有 VU 共享一次运行的总迭代数。 |
+| 调度器与执行器 | 复用 `internal/execution` 和 `lib/executor`。`shared-iterations` 让所有 VU 共享全场迭代数，`constant-vus` 让各分片在指定时长内保持分配的 VU 数。 |
 | Go Runner 与 VU | 实现 `lib.Runner`、`lib.InitializedVU` 和 `lib.ActiveVU`。每个 VU 持有自己的网络状态，包括连接池、Cookie Jar 和标签。完成一轮场景时发送 `iterations` 与 `iteration_duration` 样本。 |
 | HTTP 适配层 | 将场景请求转换成 `httpext.ParsedHTTPRequest`，带上运行上下文和 VU 状态调用 `MakeRequest`。由上游 HTTP 路径记录请求数、阶段耗时和请求失败样本。 |
 | 指标与结果 | 消费 k6 的指标样本并使用 `metrics` 聚合器。摘要呈现完成迭代数、请求数、失败请求比例和 HTTP 请求耗时 p95。 |
@@ -43,7 +43,7 @@ flowchart TD
 
 ## 分片入口
 
-分布式节点通过 `engine.RunShard` 接入。它用 k6 的 `ExecutionTuple` 和 `shared-iterations` 计算本节点的 VU 与迭代预算，在 `Scheduler.Init` 与 `Scheduler.Run` 之间等待开始指令。即使该节点的分片分到零次迭代，也参与就绪与收尾。
+分布式节点通过 `engine.RunShard` 接入。它用 k6 的 `ExecutionTuple` 和选定的执行器计算本节点的 VU 配额；定次模型分配迭代数，定时模型分配请求上限，在 `Scheduler.Init` 与 `Scheduler.Run` 之间等待开始指令。即使该节点的分片分到零次迭代，也参与就绪与收尾。
 
 ```mermaid
 flowchart LR
@@ -56,7 +56,7 @@ flowchart LR
     samples --> batch["计数增量和原始耗时 · 批量上报"]
 ```
 
-采样线程使用同一通道生成本机摘要和上报批次。它保留 HTTP 耗时原始值，节点结束前刷新尾部批次。分片使用节点本机的目标 URL，并关闭 HTTP 重定向。跨节点统计和结束确认由 `sun` 负责。[分片代码](../engine/shard.go) · [全局聚合](../internal/fleet/aggregate.go)
+采样线程使用同一通道生成本机摘要和上报批次。它保留 HTTP 耗时原始值，节点结束前刷新尾部批次。分片使用节点本机的目标 URL、请求头和固定 JSON 请求体，并关闭 HTTP 重定向。跨节点统计和结束确认由 `sun` 负责。[30 秒 POST 验收](mvp-4.md) · [分片代码](../engine/shard.go) · [全局聚合](../internal/fleet/aggregate.go)
 
 ## 验收
 

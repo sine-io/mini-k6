@@ -227,8 +227,8 @@ func (s *Store) recover() error {
 				if n.Error == "" {
 					n.Error = "sun restarted before the shard stream was complete"
 				}
-			} else if n.Status == "completed" && (n.Iterations != n.ExpectedIterations || n.Requests != n.ExpectedIterations) {
-				n.Status, n.Error = "failed", "completed stream count differs from its allocation"
+			} else if n.Status == "completed" && !r.Plan.validCounts(n.Iterations, n.Requests, n.ExpectedIterations) {
+				n.Status, n.Error = "failed", "completed stream counts are inconsistent with the workload"
 			}
 		}
 		r.Status, r.Complete, r.Totals = "interrupted", false, all.totals()

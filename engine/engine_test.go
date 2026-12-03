@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sine-io/mini-k6/lib/executor"
 )
 
 func TestRunCountsCompletedIterationsAndHTTPFailures(t *testing.T) {
@@ -109,11 +111,16 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 	defer server.Close()
 
 	cases := map[string]Options{
-		"relative URL":              {URL: "/path", VUs: 1, Iterations: 1},
-		"unsupported scheme":        {URL: "file:///tmp/example", VUs: 1, Iterations: 1},
-		"zero VUs":                  {URL: server.URL, VUs: 0, Iterations: 1},
-		"zero iterations":           {URL: server.URL, VUs: 1, Iterations: 0},
-		"fewer iterations than VUs": {URL: server.URL, VUs: 2, Iterations: 1},
+		"relative URL":                   {URL: "/path", VUs: 1, Iterations: 1},
+		"unsupported scheme":             {URL: "file:///tmp/example", VUs: 1, Iterations: 1},
+		"zero VUs":                       {URL: server.URL, VUs: 0, Iterations: 1},
+		"zero iterations":                {URL: server.URL, VUs: 1, Iterations: 0},
+		"fewer iterations than VUs":      {URL: server.URL, VUs: 2, Iterations: 1},
+		"unknown executor":               {URL: server.URL, VUs: 1, Executor: "unknown"},
+		"mixed time and iteration count": {URL: server.URL, VUs: 1, Iterations: 1, Duration: time.Second},
+		"timed with fixed count":         {URL: server.URL, VUs: 1, Iterations: 1, Executor: "constant-vus", Duration: time.Second, MaxIterations: 1},
+		"shorter than k6 minimum":        {URL: server.URL, VUs: 1, Executor: "constant-vus", Duration: time.Millisecond, MaxIterations: 1},
+		"insufficient timed budget":      {URL: server.URL, VUs: 2, Executor: "constant-vus", Duration: time.Second, MaxIterations: 1},
 	}
 	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -121,5 +128,19 @@ func TestRunRejectsInvalidOptions(t *testing.T) {
 				t.Error("expected a configuration error")
 			}
 		})
+	}
+}
+
+func TestTimedRunReportsInterruptedIterationAfterGrace(t *testing.T) {
+	previous := executor.DefaultGracefulStopValue
+	executor.DefaultGracefulStopValue = 10 * time.Millisecond
+	t.Cleanup(func() { executor.DefaultGracefulStopValue = previous })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	summary, err := Run(t.Context(), Options{URL: server.URL, VUs: 1, Executor: "constant-vus", Duration: time.Second, MaxIterations: 10})
+	if err == nil || summary.Iterations != 0 || errors.Is(err, context.Canceled) {
+		t.Fatalf("forced stop produced summary=%+v error=%v", summary, err)
 	}
 }

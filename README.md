@@ -1,10 +1,10 @@
 # mini-k6
 
-mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。内置 GET 场景的虚拟用户（VU）共同完成指定的总迭代数。可运行单机 CLI，在 Go 程序中调用 `engine.Run(ctx, opts)`，或由 `sun` 把一次运行分给多个 `flowers` 节点。
+mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。虚拟用户（VU）可共同完成指定的总迭代数，也可按固定并发运行指定时长。每次迭代执行一个 GET 或 POST。可运行单机 CLI，在 Go 程序中调用 `engine.Run(ctx, opts)`，或由 `sun` 把一次运行分给多个 `flowers` 节点。
 
 [Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.1) · [上游代码与许可证](NOTICE.md)
 
-已发布的 v0.1.1 提供单机引擎。当前 `main` 支持双节点执行、Web 控制台、SQLite 历史、全局阈值和离线 HTML 报告。真实双机和原生 k6 性能验收仍在跟踪。[MVP 3 使用说明](docs/mvp-3.md) · [双机验收进度](https://github.com/sine-io/mini-k6/issues/5)
+已发布的 v0.1.1 提供单机引擎。当前 `main` 支持命名 HTTP 场景、双节点定时执行、Web 控制台、SQLite 历史、全局阈值和离线 HTML 报告。真实双机和原生 k6 性能验收仍在跟踪。[运行 4 VU、30 秒的 JSON POST](docs/mvp-4.md) · [MVP 3 使用说明](docs/mvp-3.md) · [双机验收进度](https://github.com/sine-io/mini-k6/issues/5)
 
 ## 构建与运行
 
@@ -16,11 +16,11 @@ CGO_ENABLED=0 go build -trimpath -o mini-k6 ./cmd/mini-k6
 go test ./...
 ```
 
-`--vus` 和 `--iterations` 均默认为 1，总迭代数应大于等于 VU 数。每个 VU 复用自己的连接池。单请求默认超时 60 秒，调度器使用 shared-iterations 的默认 10 分钟运行上限和 30 秒优雅停止期。
+`--vus` 和 `--iterations` 均默认为 1，总迭代数应大于等于 VU 数。单机也可指定定时模型，例如 `./mini-k6 run --url http://127.0.0.1:8080/health --vus 4 --executor constant-vus --duration 30s --max-iterations 10000`。此处的迭代上限需覆盖预期请求数。每个 VU 复用自己的连接池。单请求默认超时 60 秒，调度器使用 shared-iterations 的默认 10 分钟运行上限和 30 秒优雅停止期。
 
 ## 读取结果
 
-程序在标准输出写入一行 JSON，诊断信息写入标准错误。一次迭代发起一次 GET，重定向可产生额外 HTTP 请求。
+程序在标准输出写入一行 JSON，诊断信息写入标准错误。单机示例每次迭代发起一次 GET。单机共享迭代模式会跟随重定向，可能产生额外 HTTP 请求。定时模式和分布式任务均在首次响应处停止跟随重定向。
 
 | JSON 字段 | 含义 |
 | --- | --- |
@@ -59,5 +59,6 @@ CGO_ENABLED=0 go build -trimpath -o flowers ./cmd/flowers
 | --- | --- |
 | [压测平台架构](docs/platform-architecture.md) | 中心端 sun、压力节点 flowers、双节点数据流及完整平台蓝图 |
 | [压测引擎架构](docs/engine-architecture.md) | Go VU 生命周期、原版执行分片、HTTP 与迭代采样、取消与收尾 |
+| [定时负载与命名 HTTP 场景](docs/mvp-4.md) | 节点配置、命令行与 Web 提交、30 秒 POST 的独立计数验收 |
 | [双节点功能验收](docs/distributed-acceptance.md) | 部署命令、服务端独立计数、失联演练和结果上报开销 |
 | [MVP 性能验收](docs/performance.md) | 对照原生 k6 的工作负载、测量方法、判定门槛和复测条件 |

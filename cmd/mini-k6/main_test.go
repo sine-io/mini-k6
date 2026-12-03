@@ -38,6 +38,18 @@ func TestRunCommandReportsRedirectAndFailure(t *testing.T) {
 	}
 }
 
+func TestTimedCommandReportsBudgetExhaustion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"run", "--url", server.URL, "--executor", "constant-vus", "--duration", "30s", "--max-iterations", "3"}, &stdout, &stderr)
+	var result report
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || code != 1 || result.Status != "failed" || result.HTTPRequests != 3 {
+		t.Fatalf("code=%d report=%+v stderr=%s err=%v", code, result, stderr.String(), err)
+	}
+}
+
 func TestRunCommandRejectsInvalidArgs(t *testing.T) {
 	for _, args := range [][]string{nil, {"run", "--vus", "bad"}, {"run", "--url", "/relative"}} {
 		var stdout, stderr bytes.Buffer

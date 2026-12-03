@@ -28,7 +28,7 @@ func TestStoreRestartRecoversAcceptedBatchesAndCompletedNodes(t *testing.T) {
 	plan := Plan{Nodes: []string{"a", "b"}, VUs: 2, Iterations: 4,
 		Thresholds: map[string][]string{"http_req_failed": {"rate<0.5"}}}
 	r := Report{ID: "active", Status: "preparing", CreatedAt: at, Plan: plan, Nodes: []NodeReport{
-		{Node: "a", ExpectedIterations: 2}, {Node: "b", ExpectedIterations: 2},
+		{Node: "a", ExpectedIterations: new(int64(2))}, {Node: "b", ExpectedIterations: new(int64(2))},
 	}}
 	if err := s.begin(plan, r); err != nil {
 		t.Fatal(err)
@@ -119,5 +119,60 @@ func TestStoreTerminalHistoryAndPagination(t *testing.T) {
 	}
 	if _, err := s.report("no-such-run"); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("missing run: %v", err)
+	}
+}
+
+func TestTimedRunRecoveryChecksStreamAndActualCounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "timed.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	plan := Plan{
+		Nodes: []string{"finished", "mismatch", "missing"}, VUs: 3,
+		Executor: "constant-vus", Duration: "30s", Scenario: "checkout", ScenarioVersion: "v1",
+	}
+	at := time.Now().UTC()
+	r := Report{ID: "timed", Plan: plan, CreatedAt: at, Status: "running"}
+	for _, name := range plan.Nodes {
+		last := 1
+		if name == "missing" {
+			last = 2
+		}
+		r.Nodes = append(r.Nodes, NodeReport{Node: name, Status: "completed", LastSeq: &last, AllocatedVUs: new(int64(1))})
+	}
+	if err := s.begin(plan, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range plan.Nodes {
+		b := engine.Batch{Iterations: 2, Requests: 2, RateSamples: 2, Durations: []float64{1, 2}}
+		if name == "mismatch" {
+			b.Iterations = 1
+		}
+		if err := s.add(r.ID, name, 1, b, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.report(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "interrupted" || got.Complete || got.Plan.Executor != plan.Executor || got.Plan.Duration != plan.Duration ||
+		got.Plan.Scenario != plan.Scenario || got.Plan.ScenarioVersion != plan.ScenarioVersion || got.Totals.Requests != 6 {
+		t.Fatalf("recovered timed report: %+v", got)
+	}
+	for i, status := range []string{"completed", "failed", "interrupted"} {
+		n := got.Nodes[i]
+		if n.Status != status || n.Complete != (status != "interrupted") || n.AllocatedVUs == nil || *n.AllocatedVUs != 1 || n.Requests != 2 {
+			t.Errorf("recovered shard %s: %+v", plan.Nodes[i], n)
+		}
 	}
 }

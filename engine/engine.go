@@ -1,4 +1,4 @@
-// Package engine runs a compiled HTTP GET scenario using the k6 scheduler.
+// Package engine runs pure Go HTTP scenarios using the k6 scheduler.
 package engine
 
 import (
@@ -17,17 +17,24 @@ import (
 	"github.com/sine-io/mini-k6/internal/execution/local"
 	"github.com/sine-io/mini-k6/lib"
 	"github.com/sine-io/mini-k6/lib/executor"
+	"github.com/sine-io/mini-k6/lib/types"
 	"github.com/sine-io/mini-k6/metrics"
 )
 
 // ErrInvalidOptions identifies an invalid target or workload.
 var ErrInvalidOptions = errors.New("invalid options")
 
-// Options sets the target and the total iterations shared by all VUs.
+// Options sets a local HTTP request and its k6 workload. An empty Executor
+// selects shared-iterations. For constant-vus, Duration is the active period
+// and MaxIterations caps admitted iterations across the complete run.
 type Options struct {
-	URL        string
-	VUs        int64
-	Iterations int64
+	URL           string
+	VUs           int64
+	Iterations    int64
+	Executor      string
+	Duration      time.Duration
+	MaxIterations int64
+	Request       Request
 }
 
 // Summary contains all observations received before a run ended.
@@ -50,7 +57,7 @@ func (o Options) k6Options() (lib.Options, error) {
 		}
 	}
 
-	scenario, err := sharedScenario(o.VUs, o.Iterations)
+	scenario, err := o.scenario()
 	if err != nil {
 		return lib.Options{}, err
 	}
@@ -64,19 +71,40 @@ func (o Options) k6Options() (lib.Options, error) {
 	}, nil
 }
 
-func sharedScenario(vus, iterations int64) (executor.SharedIterationsConfig, error) {
+func (o Options) scenario() (lib.ExecutorConfig, error) {
 	// The scheduler allocates a buffered channel of two-word VU interfaces.
 	const vuSlotBytes = 2 * (strconv.IntSize / 8)
-	if vus > math.MaxInt/vuSlotBytes {
-		return executor.SharedIterationsConfig{}, fmt.Errorf("%w: VU pool size overflows the platform address space", ErrInvalidOptions)
+	if o.VUs > math.MaxInt/vuSlotBytes {
+		return nil, fmt.Errorf("%w: VU pool size overflows the platform address space", ErrInvalidOptions)
 	}
-	scenario := executor.NewSharedIterationsConfig(lib.DefaultScenarioName)
-	scenario.VUs = null.IntFrom(vus)
-	scenario.Iterations = null.IntFrom(iterations)
-	if err := errors.Join(scenario.Validate()...); err != nil {
-		return executor.SharedIterationsConfig{}, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+	var cfg lib.ExecutorConfig
+	switch o.Executor {
+	case "", "shared-iterations":
+		if o.Duration != 0 || o.MaxIterations != 0 {
+			return nil, fmt.Errorf("%w: duration and max iterations apply only to constant-vus", ErrInvalidOptions)
+		}
+		sc := executor.NewSharedIterationsConfig(lib.DefaultScenarioName)
+		sc.VUs = null.IntFrom(o.VUs)
+		sc.Iterations = null.IntFrom(o.Iterations)
+		cfg = sc
+	case "constant-vus":
+		if o.Iterations != 0 || o.MaxIterations < o.VUs {
+			return nil, fmt.Errorf("%w: constant-vus requires a request budget of at least the number of VUs and no fixed iteration count", ErrInvalidOptions)
+		}
+		sc := executor.NewConstantVUsConfig(lib.DefaultScenarioName)
+		if o.Duration > math.MaxInt64-sc.GetGracefulStop() {
+			return nil, fmt.Errorf("%w: duration plus graceful stop overflows", ErrInvalidOptions)
+		}
+		sc.VUs = null.IntFrom(o.VUs)
+		sc.Duration = types.NullDurationFrom(o.Duration)
+		cfg = sc
+	default:
+		return nil, fmt.Errorf("%w: unknown executor %q", ErrInvalidOptions, o.Executor)
 	}
-	return scenario, nil
+	if err := errors.Join(cfg.Validate()...); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
+	}
+	return cfg, nil
 }
 
 // Run executes the scenario and returns the observed metrics, including partial
@@ -94,16 +122,21 @@ func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Con
 		return Summary{}, err
 	}
 
-	expected := opts.Iterations
+	count := opts.Iterations
+	timed := opts.Executor == "constant-vus"
+	if timed {
+		count = opts.MaxIterations
+	}
+	if shard != nil || timed {
+		options.MaxRedirects = null.IntFrom(0)
+	}
 	if shard != nil {
 		segment, sequence, tuple, err := shard.parse(opts.VUs)
 		if err != nil {
 			return Summary{}, err
 		}
 		options.ExecutionSegment, options.ExecutionSegmentSequence = segment, sequence
-		options.MaxRedirects = null.IntFrom(0)
-		cfg := options.Scenarios[lib.DefaultScenarioName].(executor.SharedIterationsConfig)
-		expected = cfg.GetIterations(tuple)
+		_, count = allocate(opts.VUs, count, tuple)
 	}
 
 	registry := metrics.NewRegistry()
@@ -112,9 +145,12 @@ func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Con
 		Registry:       registry,
 		BuiltinMetrics: metrics.RegisterBuiltinMetrics(registry),
 	}
-	runner, err := newRunner(opts.URL, pre, options)
+	runner, err := newRunner(opts.URL, pre, options, opts.Request)
 	if err != nil {
 		return Summary{}, err
+	}
+	if timed {
+		runner.budget = newRequestBudget(count)
 	}
 	scheduler, err := execution.NewScheduler(&lib.TestRunState{
 		TestPreInitState: pre,
@@ -157,8 +193,14 @@ func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Con
 	if err := ctx.Err(); err != nil {
 		return summary, err
 	}
-	if summary.Iterations != expected {
-		return summary, fmt.Errorf("run incomplete: completed %d of %d iterations", summary.Iterations, expected)
+	if timed {
+		interrupted := scheduler.GetState().GetPartialIterationCount()
+		if interrupted > 0 || summary.HTTPRequests != summary.Iterations {
+			return summary, fmt.Errorf("run incomplete: %d interrupted iterations, %d HTTP requests and %d completed iterations",
+				interrupted, summary.HTTPRequests, summary.Iterations)
+		}
+	} else if summary.Iterations != count {
+		return summary, fmt.Errorf("run incomplete: completed %d of %d iterations", summary.Iterations, count)
 	}
 	return summary, nil
 }

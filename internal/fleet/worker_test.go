@@ -120,11 +120,11 @@ func TestWorkerExpiresLeaseAndRetriesIdenticalEnd(t *testing.T) {
 
 func TestWorkerBudgetUsesLocalShare(t *testing.T) {
 	cmd := Command{VUs: 4, Iterations: 100, Shard: engine.Shard{Segment: "0:1/2", Sequence: "0,1/2,1"}}
-	if err := checkWorkerBudget(WorkerConfig{MaxVUs: 2, MaxIterations: 50}, cmd); err != nil {
+	if _, err := workerLoadOptions(WorkerConfig{MaxVUs: 2, MaxIterations: 50}, cmd); err != nil {
 		t.Fatal(err)
 	}
 	for _, config := range []WorkerConfig{{MaxVUs: 1, MaxIterations: 50}, {MaxVUs: 2, MaxIterations: 49}} {
-		if checkWorkerBudget(config, cmd) == nil {
+		if _, err := workerLoadOptions(config, cmd); err == nil {
 			t.Fatalf("accepted shard with local budget %+v", config)
 		}
 	}

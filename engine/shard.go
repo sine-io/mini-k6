@@ -8,7 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/guregu/null.v3"
+
 	"github.com/sine-io/mini-k6/lib"
+	"github.com/sine-io/mini-k6/lib/executor"
 	"github.com/sine-io/mini-k6/metrics"
 )
 
@@ -29,15 +32,32 @@ type Batch struct {
 
 // Allocation returns the shard's VUs and iterations using k6's shared-iterations resegmentation.
 func Allocation(vus, iterations int64, shard Shard) (localVUs, localIterations int64, err error) {
-	cfg, err := sharedScenario(vus, iterations)
+	return AllocationFor(Options{VUs: vus, Iterations: iterations}, shard)
+}
+
+// AllocationFor returns the VU allocation and either the assigned shared
+// iterations or the local hard cap on iterations for constant-vus.
+func AllocationFor(opts Options, shard Shard) (localVUs, localIterations int64, err error) {
+	if _, err := opts.scenario(); err != nil {
+		return 0, 0, err
+	}
+	_, _, tuple, err := shard.parse(opts.VUs)
 	if err != nil {
 		return 0, 0, err
 	}
-	_, _, tuple, err := shard.parse(vus)
-	if err != nil {
-		return 0, 0, err
+	count := opts.Iterations
+	if opts.Executor == "constant-vus" {
+		count = opts.MaxIterations
 	}
-	return cfg.GetVUs(tuple), cfg.GetIterations(tuple), nil
+	localVUs, localIterations = allocate(opts.VUs, count, tuple)
+	return localVUs, localIterations, nil
+}
+
+func allocate(vus, iterations int64, tuple *lib.ExecutionTuple) (int64, int64) {
+	// Resegment the budget on exactly those nodes that receive VUs. Both
+	// constant-vus and shared-iterations scale their VUs through the same tuple.
+	cfg := executor.SharedIterationsConfig{VUs: null.IntFrom(vus), Iterations: null.IntFrom(iterations)}
+	return cfg.GetVUs(tuple), cfg.GetIterations(tuple)
 }
 
 func (shard Shard) parse(vus int64) (*lib.ExecutionSegment, *lib.ExecutionSegmentSequence, *lib.ExecutionTuple, error) {

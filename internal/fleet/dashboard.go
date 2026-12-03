@@ -187,6 +187,15 @@ func dashboardConfig(report Report, windowCount int, step time.Duration) map[str
 		integrity = "结果完整"
 	}
 	info := []string{fmt.Sprintf("运行 %s · 状态 %s · %s。", report.ID, report.Status, integrity)}
+	plan := report.Plan
+	if plan.Executor == "constant-vus" {
+		info = append(info, fmt.Sprintf("固定并发 %d VU，计划时长 %s，实际完成 %d 轮。", plan.VUs, plan.Duration, report.Totals.Iterations))
+	} else if plan.Iterations > 0 {
+		info = append(info, fmt.Sprintf("共享迭代 %d VU，实际完成 %d / %d 轮。", plan.VUs, report.Totals.Iterations, plan.Iterations))
+	}
+	if plan.Scenario != "" {
+		info = append(info, fmt.Sprintf("HTTP 场景 %s %s。", plan.Scenario, plan.ScenarioVersion))
+	}
 	switch windowCount {
 	case 0:
 		info = append(info, "中心端尚未收到指标样本。")

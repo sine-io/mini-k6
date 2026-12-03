@@ -41,7 +41,7 @@ while IFS= read -r -d '' path; do
         lib/archive.go)                  expected=ee4731b6de48e41dda0fc4afb6cd0822ffda151a ;;
         lib/test_state.go)               expected=f443a680e2f909666ed1453d708a2e5f8b18de6e ;;
         lib/vu_state.go)                 expected=7f125bfd3cae02685d71186e5fb867a5f197ce8d ;;
-        lib/executor/helpers.go)         expected=7a52b33d082acf565aa42544a1972cb26ff97d42 ;;
+        lib/executor/helpers.go)         expected=a0016c8a89a7f573d638ae3a2a20072546642d07 ;;
         *)                               expected='' ;;
     esac
     if [[ $(git hash-object -- "$path") != "$expected" ]]; then

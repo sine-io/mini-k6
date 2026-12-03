@@ -2,9 +2,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -18,6 +20,8 @@ type counters struct {
 	Run         string           `json:"run"`
 	Requests    int64            `json:"completed_requests"`
 	Failures    int64            `json:"responses_503"`
+	Invalid     int64            `json:"invalid_requests"`
+	PeakActive  int64            `json:"peak_concurrent_requests"`
 	WriteErrors int64            `json:"write_errors"`
 	ByPeer      map[string]int64 `json:"requests_by_peer"`
 	WindowNS    int64            `json:"completion_window_ns"`
@@ -28,6 +32,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:7070", "address of the fixture on the test network")
 	failAt := flag.Int64("fail-at", 0, "return 503 on this request number (0 disables)")
 	delay := flag.Duration("delay", 0, "fixed response delay")
+	checkout := flag.Bool("checkout", false, "serve /checkout and validate the MVP4 JSON POST")
 	flag.Parse()
 	if *failAt < 0 || *delay < 0 || flag.NArg() > 0 {
 		fmt.Fprintln(os.Stderr, "expected nonnegative delay and request number, with no positional arguments")
@@ -37,19 +42,46 @@ func main() {
 	var received atomic.Int64
 	var mutex sync.Mutex
 	var first time.Time
+	var active int64
 	data := counters{Run: *run, ByPeer: make(map[string]int64)}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /bench", func(w http.ResponseWriter, r *http.Request) {
+	route := "GET /bench"
+	if *checkout {
+		route = "/checkout"
+	}
+	mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+		if *checkout && !validCheckout(w, r) {
+			mutex.Lock()
+			data.Invalid++
+			mutex.Unlock()
+			http.Error(w, "expected checkout POST with the fixture headers and body", http.StatusBadRequest)
+			return
+		}
 		id := received.Add(1)
+		if *checkout {
+			mutex.Lock()
+			active++
+			data.PeakActive = max(active, data.PeakActive)
+			mutex.Unlock()
+		}
+		deactivate := func() {
+			if *checkout {
+				mutex.Lock()
+				active--
+				mutex.Unlock()
+			}
+		}
 		if *delay > 0 {
 			timer := time.NewTimer(*delay)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
 			case <-r.Context().Done():
+				deactivate()
 				return
 			}
 		}
+		deactivate()
 		status := http.StatusOK
 		if id == *failAt {
 			status = http.StatusServiceUnavailable
@@ -86,7 +118,16 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(snapshot)
 	})
-	log.Printf("serving /bench and /stats on %s", *listen)
+	log.Printf("serving %s and /stats on %s", route, *listen)
 	server := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
+}
+
+func validCheckout(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-Test") != "yes" {
+		return false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	var compact bytes.Buffer
+	return err == nil && json.Compact(&compact, body) == nil && compact.String() == `{"sku":1}`
 }

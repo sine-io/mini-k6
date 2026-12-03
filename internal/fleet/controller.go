@@ -5,13 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +34,12 @@ type Controller struct {
 }
 
 type registration struct {
-	session, version, target string
-	lastSeen                 time.Time
+	Poll
+	lastSeen time.Time
 }
 
 type fleetRun struct {
+	scenario         ScenarioInfo
 	createdAt        time.Time
 	rules            []thresholdRule
 	id               string
@@ -53,7 +54,8 @@ type fleetRun struct {
 type assignedNode struct {
 	session                    string
 	shard                      engine.Shard
-	expected                   int64
+	expected                   *int64
+	vus                        int64
 	ledger                     streamLedger
 	dispatched, ready, started bool
 	lost, failure              string
@@ -168,9 +170,12 @@ func (c *Controller) submit(w http.ResponseWriter, r *http.Request) {
 	if !readMessage(w, r, &plan) {
 		return
 	}
-	if len(plan.Nodes) == 0 || len(plan.Nodes) > len(c.tokens) || plan.VUs < 1 || plan.VUs > MaxVUs ||
-		plan.Iterations < plan.VUs || plan.Iterations > MaxIterations {
-		http.Error(w, "invalid node set or workload", http.StatusBadRequest)
+	if len(plan.Nodes) == 0 || len(plan.Nodes) > len(c.tokens) {
+		http.Error(w, "invalid node set", http.StatusBadRequest)
+		return
+	}
+	if err := plan.normalize(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	rules, err := compileThresholds(plan.Thresholds)
@@ -206,23 +211,69 @@ func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*f
 		return nil, err
 	}
 	run := &fleetRun{createdAt: now.UTC(), rules: rules, id: rand.Text(), plan: plan, nodes: make(map[string]*assignedNode), status: "preparing"}
-	var target string
+	// With no explicit timed ceiling, use the largest whole per-VU allowance
+	// every assigned worker can support, within the global request limit.
+	perVU := int64(MaxIterations)
 	for i, name := range plan.Nodes {
 		m, ok := c.members[name]
-		if !ok || now.Sub(m.lastSeen) >= c.lease || m.version != Protocol || (i > 0 && m.target != target) {
-			return nil, fmt.Errorf("worker %q is unavailable, incompatible, or configured for a different target", name)
+		if !ok || now.Sub(m.lastSeen) >= c.lease || !slices.Contains(m.Executors, plan.Executor) {
+			return nil, fmt.Errorf("worker %q is unavailable or does not support %s", name, plan.Executor)
 		}
 		if run.nodes[name] != nil {
 			return nil, errors.New("duplicate worker")
 		}
-		target = m.target
+		info, ok := m.Scenarios[plan.Scenario]
+		if !ok || (plan.ScenarioVersion != "" && plan.ScenarioVersion != info.Version) ||
+			(i > 0 && run.scenario != info) {
+			return nil, fmt.Errorf("worker %q has a missing or different scenario %q (version or fingerprint)", name, plan.Scenario)
+		}
+		run.scenario = info
+		plan.ScenarioVersion = info.Version
 		shard := engine.Shard{Segment: segs[i].String(), Sequence: sequence.String()}
-		_, expected, err := engine.Allocation(plan.VUs, plan.Iterations, shard)
+		vus, _, err := engine.Allocation(plan.VUs, plan.VUs, shard)
 		if err != nil {
 			return nil, err
 		}
-		run.nodes[name] = &assignedNode{session: m.session, shard: shard, expected: expected, ledger: newStreamLedger(expected)}
+		if m.MaxVUs > 0 && vus > m.MaxVUs {
+			return nil, fmt.Errorf("worker %q requires %d VUs, limit %d", name, vus, m.MaxVUs)
+		}
+		if plan.timed() {
+			duration, _ := time.ParseDuration(plan.Duration)
+			available, _ := time.ParseDuration(m.MaxDuration)
+			if duration > available {
+				return nil, fmt.Errorf("worker %q permits durations up to %s", name, available)
+			}
+			if vus > 0 {
+				perVU = min(perVU, m.MaxIterations/vus)
+			}
+		}
+		run.nodes[name] = &assignedNode{session: m.Session, shard: shard, vus: vus}
 	}
+	count := plan.Iterations
+	if plan.timed() {
+		if plan.MaxIterations == 0 {
+			plan.MaxIterations = min(int64(MaxIterations), perVU*plan.VUs)
+		}
+		if plan.MaxIterations < plan.VUs {
+			return nil, errors.New("insufficient worker iteration budget")
+		}
+		count = plan.MaxIterations
+	}
+	for _, name := range plan.Nodes {
+		s := run.nodes[name]
+		_, budget, err := engine.Allocation(plan.VUs, count, s.shard)
+		if err != nil {
+			return nil, err
+		}
+		if limit := c.members[name].MaxIterations; limit > 0 && budget > limit {
+			return nil, fmt.Errorf("worker %q requires %d iterations, limit %d", name, budget, limit)
+		}
+		s.ledger = newStreamLedger(budget)
+		if !plan.timed() {
+			s.expected = &budget
+		}
+	}
+	run.plan = plan
 	if c.store != nil {
 		if err := c.store.begin(plan, run.snapshot()); err != nil {
 			return nil, storageError{err}
@@ -279,12 +330,10 @@ func (c *Controller) find(id string) *fleetRun {
 
 func (c *Controller) poll(p Poll, now time.Time) (any, error) {
 	cmd := Command{Action: "idle", LeaseMillis: c.lease.Milliseconds()}
-	hash, err := hex.DecodeString(p.Target)
-	if p.Version != Protocol || err != nil || len(hash) != sha256.Size {
-		return nil, errors.New("incompatible version or invalid target fingerprint")
+	if err := p.normalizeCapabilities(); err != nil {
+		return nil, err
 	}
 	run := c.current
-	m := c.members[p.Node]
 	var s *assignedNode
 	if run != nil {
 		s = run.nodes[p.Node]
@@ -295,11 +344,11 @@ func (c *Controller) poll(p Poll, now time.Time) (any, error) {
 		return cmd, nil
 	}
 	if run != nil && !run.finished && s != nil && s.lost == "" && !s.ledger.complete() &&
-		(s.session != p.Session || (m.target != "" && m.target != p.Target)) {
+		(s.session != p.Session || run.scenario != p.Scenarios[run.plan.Scenario] || !slices.Contains(p.Executors, run.plan.Executor)) {
 		s.lost = "worker session or target changed"
 		run.stop("incomplete", now)
 	}
-	c.members[p.Node] = registration{p.Session, p.Version, p.Target, now}
+	c.members[p.Node] = registration{Poll: p, lastSeen: now}
 	if run == nil || run.finished || s == nil || s.session != p.Session {
 		return cmd, nil
 	}
@@ -315,6 +364,13 @@ func (c *Controller) poll(p Poll, now time.Time) (any, error) {
 	}
 	if p.RunID == "" {
 		cmd.Action, cmd.VUs, cmd.Iterations, cmd.Shard = "prepare", run.plan.VUs, run.plan.Iterations, s.shard
+		// Keep the default shared GET prepare command compatible with older workers.
+		if run.plan.timed() {
+			cmd.Executor, cmd.Duration, cmd.MaxIterations = run.plan.Executor, run.plan.Duration, run.plan.MaxIterations
+		}
+		if run.plan.Scenario != "default" {
+			cmd.Scenario, cmd.ScenarioVersion, cmd.ScenarioFingerprint = run.plan.Scenario, run.scenario.Version, run.scenario.Fingerprint
+		}
 		s.dispatched = true
 		return cmd, nil
 	}
@@ -426,7 +482,7 @@ func (c *Controller) advance(now time.Time) error {
 			continue
 		}
 		if s.ledger.complete() {
-			if s.end != nil && s.end.Status == "completed" && (s.ledger.iterations != s.expected || s.ledger.requests != s.expected) {
+			if s.end != nil && s.end.Status == "completed" && !run.plan.validCounts(s.ledger.iterations, s.ledger.requests, s.expected) {
 				s.failure = "completed stream count differs from its allocation"
 				run.stop("failed", now)
 			}
@@ -472,10 +528,10 @@ func (c *Controller) advance(now time.Time) error {
 }
 
 func (run *fleetRun) snapshot() Report {
-	report := Report{CreatedAt: run.createdAt, Plan: run.plan, ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals()}
+	report := Report{ScenarioFingerprint: run.scenario.Fingerprint, CreatedAt: run.createdAt, Plan: run.plan, ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals()}
 	for _, name := range run.plan.Nodes {
 		s := run.nodes[name]
-		n := NodeReport{Iterations: s.ledger.iterations, Requests: s.ledger.requests, Node: name, ExpectedIterations: s.expected, Complete: s.ledger.complete(), Status: "preparing"}
+		n := NodeReport{AllocatedVUs: &s.vus, Iterations: s.ledger.iterations, Requests: s.ledger.requests, Node: name, ExpectedIterations: s.expected, Complete: s.ledger.complete(), Status: "preparing"}
 		if s.end != nil {
 			n.LastSeq = &s.end.LastSeq
 			n.StartedAt = s.end.StartedAt

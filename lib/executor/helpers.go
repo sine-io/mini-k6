@@ -12,9 +12,6 @@ import (
 	"github.com/sine-io/mini-k6/lib"
 )
 
-// Shared by the upstream executors; the constant-vus executor is trimmed here.
-const minDuration = 1 * time.Second
-
 // handleInterrupt returns true if err is InterruptError and if so it
 // cancels the executor context passed with ctx.
 func handleInterrupt(ctx context.Context, err error) bool {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -20,8 +21,12 @@ import (
 	"github.com/sine-io/mini-k6/metrics"
 )
 
-// goRunner runs the single compiled HTTP GET scenario.
+// goRunner runs one compiled HTTP operation per VU iteration.
 type goRunner struct {
+	method   string
+	headers  http.Header
+	body     []byte
+	budget   *requestBudget
 	target   httpext.URL
 	pre      *lib.TestPreInitState
 	options  lib.Options
@@ -31,13 +36,24 @@ type goRunner struct {
 
 var _ lib.Runner = (*goRunner)(nil)
 
-func newRunner(target string, pre *lib.TestPreInitState, opts lib.Options) (*goRunner, error) {
+func newRunner(target string, pre *lib.TestPreInitState, opts lib.Options, request Request) (*goRunner, error) {
 	url, err := httpext.NewURL(target, target)
 	if err != nil {
 		return nil, err
 	}
+	request, err = request.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	headers := make(http.Header, len(request.Headers)+1)
+	for name, value := range request.Headers {
+		headers.Set(name, value)
+	}
 	dns := types.DefaultDNSConfig()
 	return &goRunner{
+		method:   request.Method,
+		headers:  headers,
+		body:     []byte(request.Body),
 		target:   url,
 		pre:      pre,
 		options:  opts,
@@ -65,7 +81,7 @@ func (r *goRunner) NewVU(
 	}
 	runTags := r.pre.Registry.RootTagSet().WithTagsFromMap(r.options.RunTags)
 	return &initializedVU{
-		target:    &r.target,
+		runner:    r,
 		transport: transport,
 		dialer:    dialer,
 		runTags:   runTags,
@@ -106,7 +122,7 @@ func (*goRunner) HandleSummary(
 
 type initializedVU struct {
 	state     *lib.State
-	target    *httpext.URL
+	runner    *goRunner
 	transport *http.Transport
 	dialer    *netext.Dialer
 	runTags   *metrics.TagSet
@@ -162,6 +178,12 @@ func (u *activeVU) RunOnce() error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if budget := u.runner.budget; budget != nil {
+		if err := budget.start(ctx); err != nil {
+			return err
+		}
+		defer budget.finish()
+	}
 	s := u.state
 	s.Iteration++
 	if next := u.GetNextIterationCounters; next != nil {
@@ -182,7 +204,7 @@ func (u *activeVU) RunOnce() error {
 
 	start := time.Now()
 	tags := s.Tags.GetCurrentValues()
-	err := u.get(ctx, tags)
+	err := u.send(ctx, tags)
 	end := time.Now()
 	cancelErr := ctx.Err()
 	s.Samples <- u.dialer.IOSamples(end, tags, s.BuiltinMetrics)
@@ -192,7 +214,10 @@ func (u *activeVU) RunOnce() error {
 	if err != nil {
 		// Ordinary network failures are measured by httpext and return a response.
 		// An adapter error means this iteration could not be executed as specified.
-		return &errext.InterruptError{Reason: "HTTP scenario: " + err.Error()}
+		s.Logger.WithError(err).Error("HTTP scenario failed")
+		// A response status or transport error can contain local request data.
+		// This reason is included in the node report sent to the controller.
+		return &errext.InterruptError{Reason: "HTTP scenario could not execute the configured request"}
 	}
 	s.Samples <- iterationSamples(start, end, tags, s.BuiltinMetrics)
 	return nil
@@ -224,10 +249,17 @@ func iterationSamples(
 	})
 }
 
-func (v *initializedVU) get(ctx context.Context, tags metrics.TagsAndMeta) error {
+func (v *initializedVU) send(ctx context.Context, tags metrics.TagsAndMeta) error {
 	s := v.state
-	req := &http.Request{Method: http.MethodGet, URL: v.target.GetURL(), Header: make(http.Header)}
-	req.Header.Set("User-Agent", s.Options.UserAgent.String)
+	r := v.runner
+	req := &http.Request{Method: r.method, URL: r.target.GetURL(), Header: r.headers.Clone()}
+	if _, configured := req.Header["User-Agent"]; !configured {
+		req.Header.Set("User-Agent", s.Options.UserAgent.String)
+	}
+	var body *bytes.Buffer
+	if len(r.body) != 0 {
+		body = bytes.NewBuffer(r.body)
+	}
 	httpext.SetRequestCookies(req, s.CookieJar, nil)
 	responseType := httpext.ResponseTypeText
 	if s.Options.DiscardResponseBodies.Bool {
@@ -235,7 +267,8 @@ func (v *initializedVU) get(ctx context.Context, tags metrics.TagsAndMeta) error
 	}
 	_, err := httpext.MakeRequest(ctx, s, &httpext.ParsedHTTPRequest{
 		Req:              req,
-		URL:              v.target,
+		URL:              &r.target,
+		Body:             body,
 		Timeout:          60 * time.Second,
 		Redirects:        s.Options.MaxRedirects,
 		ActiveJar:        s.CookieJar,

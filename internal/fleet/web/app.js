@@ -11,6 +11,7 @@ const statuses = {
   passed: "通过", not_evaluated: "未评估",
 };
 const liveStates = new Set(["preparing", "running", "canceling"]);
+const loadModels = { "shared-iterations": "共享迭代", "constant-vus": "固定并发" };
 let session = null;
 let page = 0;
 let nodes = [];
@@ -22,6 +23,7 @@ let overviewVersion = 0;
 let detailVersion = 0;
 let previewURL = "";
 let reportVersion = 0;
+let submittingSession = null;
 
 function el(tag, text, css) {
   const element = document.createElement(tag);
@@ -146,6 +148,54 @@ function displayOptions() {
     wrap.append(label);
     if (focused === node.node && byId("new-dialog").open) input.focus({ preventScroll: true });
   }
+  updateCapabilities();
+}
+
+function selectedNodes() {
+  const choices = new Set([...byId("node-options").querySelectorAll("input:checked:not(:disabled)")].map((input) => input.value));
+  return nodes.filter((node) => choices.has(node.node));
+}
+
+function setChoices(select, options) {
+  const previous = select.value;
+  select.replaceChildren(...options);
+  if (options.some((option) => option.value === previous)) select.value = previous;
+  select.disabled = !options.length;
+}
+
+function updateCapabilities() {
+  const chosen = selectedNodes();
+  const scenarios = Object.entries(chosen[0]?.scenarios || {})
+    .filter(([name, item]) => chosen.every((node) => {
+      const other = node.scenarios?.[name];
+      return other && other.version === item.version && other.fingerprint === item.fingerprint;
+    }))
+    .sort(([a], [b]) => a === b ? 0 : a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b))
+    .map(([name, item]) => {
+      const label = name === "default" ? "默认 GET" : name;
+      const option = new Option(item.version ? label + " · " + item.version : label, name);
+      option.dataset.version = item.version || "";
+      return option;
+    });
+  const executors = Object.entries(loadModels)
+    .filter(([model]) => chosen.length && chosen.every((node) => (node.executors || ["shared-iterations"]).includes(model)))
+    .map(([model, label]) => new Option(label, model));
+  setChoices(byId("scenario"), scenarios);
+  setChoices(byId("executor"), executors);
+  updateModelFields();
+  let hint = "";
+  if (!chosen.length) hint = "选择在线节点后可查看共同支持的场景与执行模型。";
+  else if (!scenarios.length) hint = "所选节点没有版本和请求配置一致的 HTTP 场景。";
+  else if (!executors.length) hint = "所选节点没有共同支持的执行模型。";
+  byId("capability-hint").textContent = hint;
+  byId("new-form").querySelector("[type=submit]").disabled = !!hint || submittingSession === session;
+}
+
+function updateModelFields() {
+  const timed = byId("executor").value === "constant-vus";
+  byId("iterations-field").hidden = byId("iterations").disabled = timed;
+  byId("duration-field").hidden = byId("duration").disabled = !timed;
+  byId("budget-field").hidden = byId("max-iterations").disabled = !timed;
 }
 
 function displayHistory() {
@@ -179,7 +229,14 @@ function displayDetail(run) {
   byId("run-status").append(badge(run.status));
   byId("run-id").textContent = run.id;
   const info = ["创建于 " + formatDate(run.created_at)];
-  if (run.plan) info.push(formatNumber(run.plan.vus) + " VU", "计划 " + formatNumber(run.plan.iterations) + " 轮");
+  const plan = run.plan;
+  const timed = plan?.executor === "constant-vus";
+  if (plan) {
+    info.push(loadModels[plan.executor || "shared-iterations"], formatNumber(plan.vus) + " VU");
+    info.push(timed ? "持续 " + plan.duration : "计划 " + formatNumber(plan.iterations) + " 轮");
+    if (timed && plan.max_iterations) info.push("迭代上限 " + formatNumber(plan.max_iterations));
+    if (plan.scenario) info.push("场景 " + [plan.scenario, plan.scenario_version].filter(Boolean).join(" · "));
+  }
   info.push(run.complete ? "样本已收齐" : liveStates.has(run.status) ? "正在收集样本" : "样本未收齐");
   byId("run-meta").textContent = info.join(" · ");
   const t = run.totals || {};
@@ -194,11 +251,13 @@ function displayDetail(run) {
     box.append(el("span", name), el("strong", value));
     return box;
   }));
+  byId("allocation-heading").textContent = timed ? "分配 VU / 完成迭代" : "完成 / 分配迭代";
   byId("shards").replaceChildren(...(run.nodes || []).map((node) => {
     const tr = el("tr");
     const state = el("td");
     state.append(badge(node.status));
-    tr.append(el("td", node.node), state, el("td", formatNumber(node.iterations) + " / " + formatNumber(node.expected_iterations)),
+    const allocation = timed ? formatNumber(node.allocated_vus) + " VU / " + formatNumber(node.iterations) : formatNumber(node.iterations) + " / " + formatNumber(node.expected_iterations);
+    tr.append(el("td", node.node), state, el("td", allocation),
       el("td", node.error || (node.complete ? "已收齐" : "未收齐")));
     return tr;
   }));
@@ -294,19 +353,34 @@ byId("open-new").addEventListener("click", () => {
   message("form-error");
   byId("new-dialog").showModal();
 });
+byId("node-options").addEventListener("change", updateCapabilities);
+byId("executor").addEventListener("change", updateModelFields);
 for (const button of document.querySelectorAll("[data-close]")) {
   button.addEventListener("click", () => byId(button.dataset.close).close());
 }
 byId("new-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const chosen = [...byId("node-options").querySelectorAll("input:checked:not(:disabled)")].map((v) => v.value);
+  if (submittingSession === session) return;
+  const chosen = selectedNodes().map((node) => node.node);
   const vus = byId("vus").valueAsNumber;
-  const iterations = byId("iterations").valueAsNumber;
-  if (!chosen.length || iterations < vus) {
-    message("form-error", !chosen.length ? "请选择至少一个在线节点。" : "总迭代数应大于或等于虚拟用户数。");
-    return;
+  const executor = byId("executor").value;
+  const scenario = byId("scenario").selectedOptions[0];
+  if (!chosen.length || !executor || !scenario) return;
+  const plan = { nodes: chosen, vus, executor };
+  if (scenario.value !== "default") {
+    plan.scenario = scenario.value;
+    plan.scenario_version = scenario.dataset.version;
   }
-  const plan = { nodes: chosen, vus, iterations };
+  if (executor === "constant-vus") {
+    plan.duration = byId("duration").value.trim();
+    if (byId("max-iterations").value) plan.max_iterations = byId("max-iterations").valueAsNumber;
+  } else {
+    plan.iterations = byId("iterations").valueAsNumber;
+    if (plan.iterations < vus) {
+      message("form-error", "总迭代数应大于或等于虚拟用户数。");
+      return;
+    }
+  }
   const thresholds = {};
   for (const [input, name] of [["rate-threshold", "http_req_failed"], ["p95-threshold", "http_req_duration"]]) {
     const value = byId(input).value.trim();
@@ -315,6 +389,7 @@ byId("new-form").addEventListener("submit", async (event) => {
   if (Object.keys(thresholds).length) plan.thresholds = thresholds;
   const active = session;
   const submit = event.submitter || byId("new-form").querySelector("[type=submit]");
+  submittingSession = active;
   submit.disabled = true;
   try {
     const run = await api("/v1/runs", "POST", plan);
@@ -326,7 +401,12 @@ byId("new-form").addEventListener("submit", async (event) => {
     await refresh();
   } catch (error) {
     if (active === session) message("form-error", error.message);
-  } finally { submit.disabled = false; }
+  } finally {
+    if (submittingSession === active) {
+      submittingSession = null;
+      if (active === session && byId("new-dialog").open) updateCapabilities();
+    }
+  }
 });
 byId("cancel-run").addEventListener("click", async () => {
   const id = selected;

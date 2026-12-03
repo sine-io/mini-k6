@@ -38,8 +38,10 @@ func (c *Controller) adminHandler(next http.HandlerFunc) http.HandlerFunc {
 }
 
 type nodeStatus struct {
-	Node   string `json:"node"`
-	Status string `json:"status"`
+	Executors []string                `json:"executors,omitempty"`
+	Scenarios map[string]ScenarioInfo `json:"scenarios,omitempty"`
+	Node      string                  `json:"node"`
+	Status    string                  `json:"status"`
 }
 
 func (c *Controller) nodes(w http.ResponseWriter, _ *http.Request) {
@@ -53,12 +55,12 @@ func (c *Controller) nodes(w http.ResponseWriter, _ *http.Request) {
 		if ok && now.Sub(m.lastSeen) < c.lease {
 			status = "online"
 			if run := c.current; run != nil && !run.finished {
-				if n := run.nodes[name]; n != nil && n.session == m.session && n.lost == "" && !n.ledger.complete() {
+				if n := run.nodes[name]; n != nil && n.session == m.Session && n.lost == "" && !n.ledger.complete() {
 					status = "busy"
 				}
 			}
 		}
-		list = append(list, nodeStatus{name, status})
+		list = append(list, nodeStatus{Node: name, Status: status, Executors: m.Executors, Scenarios: m.Scenarios})
 	}
 	c.mu.Unlock()
 	slices.SortFunc(list, func(a, b nodeStatus) int { return strings.Compare(a.Node, b.Node) })

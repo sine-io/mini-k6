@@ -33,7 +33,7 @@ func (l *streamLedger) budget() int64 {
 }
 
 // Each nonempty batch consumes at least one request or one iteration, and
-// the distributed GET scenario makes at most one request per iteration.
+// a distributed HTTP scenario makes at most one request per iteration.
 func (l *streamLedger) add(seq int, b engine.Batch, all *aggregate) error {
 	return l.accept(seq, b, all, nil)
 }

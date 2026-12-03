@@ -15,7 +15,7 @@ import (
 	"github.com/sine-io/mini-k6/metrics"
 )
 
-const usage = "usage: mini-k6 run --url URL [--vus N] [--iterations N]"
+const usage = "usage: mini-k6 run --url URL [--vus N] [--iterations N | --executor constant-vus --duration D [--max-iterations N]]"
 
 type report struct {
 	Status            string   `json:"status"`
@@ -47,7 +47,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	flags.StringVar(&opts.URL, "url", "", "HTTP(S) URL to request")
 	flags.Int64Var(&opts.VUs, "vus", 1, "number of concurrent virtual users")
-	flags.Int64Var(&opts.Iterations, "iterations", 1, "total iterations shared by all virtual users")
+	flags.StringVar(&opts.Executor, "executor", "shared-iterations", "shared-iterations or constant-vus")
+	iterations := flags.Int64("iterations", 1, "total shared iterations")
+	flags.DurationVar(&opts.Duration, "duration", 0, "active duration for constant-vus")
+	budget := flags.Int64("max-iterations", 10_000, "maximum requests for constant-vus")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -57,6 +60,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if flags.NArg() != 0 {
 		fmt.Fprintln(stderr, usage)
 		return 2
+	}
+
+	timed := opts.Executor == "constant-vus"
+	var invalidFlag string
+	flags.Visit(func(f *flag.Flag) {
+		if (timed && f.Name == "iterations") || (!timed && (f.Name == "max-iterations" || f.Name == "duration")) {
+			invalidFlag = f.Name
+		}
+	})
+	if invalidFlag != "" {
+		fmt.Fprintf(stderr, "--%s is incompatible with executor %s\n", invalidFlag, opts.Executor)
+		return 2
+	}
+	if timed {
+		opts.MaxIterations = *budget
+	} else {
+		opts.Iterations = *iterations
 	}
 
 	summary, err := engine.Run(ctx, opts)

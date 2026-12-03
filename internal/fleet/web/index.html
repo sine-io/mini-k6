@@ -54,7 +54,7 @@
           <p class="meta" id="run-meta"></p>
           <div id="metrics" class="metrics"></div>
           <h3>节点执行</h3>
-          <div class="table-wrap"><table><thead><tr><th scope="col">节点</th><th scope="col">状态</th><th scope="col">完成 / 分配迭代</th><th scope="col">结果</th></tr></thead><tbody id="shards"></tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th scope="col">节点</th><th scope="col">状态</th><th id="allocation-heading" scope="col">完成 / 分配迭代</th><th scope="col">结果</th></tr></thead><tbody id="shards"></tbody></table></div>
           <h3>全局阈值</h3>
           <div id="thresholds"></div>
           <div class="report-actions">
@@ -71,7 +71,15 @@
   <div class="section-head"><h2 id="new-title">新建运行</h2><button type="button" data-close="new-dialog" aria-label="关闭新建运行">关闭</button></div>
   <form id="new-form">
     <fieldset><legend>选择压力节点</legend><div id="node-options" class="node-options"></div></fieldset>
-    <div class="fields"><label>虚拟用户数（VU）<input id="vus" type="number" min="1" max="64" value="2" required></label><label>总迭代数<input id="iterations" type="number" min="1" max="1000000" value="100" required></label></div>
+    <div class="fields">
+      <label>HTTP 场景<select id="scenario" required></select></label>
+      <label>执行模型<select id="executor" required></select></label>
+      <label>虚拟用户数（VU）<input id="vus" type="number" min="1" max="64" value="2" required></label>
+      <label id="iterations-field">总迭代数<input id="iterations" type="number" min="1" max="1000000" value="100" required></label>
+      <label id="duration-field" hidden>持续时间<input id="duration" value="30s" placeholder="30s" required disabled></label>
+      <label id="budget-field" hidden>全场迭代上限<span class="optional">可选</span><input id="max-iterations" type="number" min="1" max="1000000" disabled></label>
+    </div>
+    <p id="capability-hint" class="muted" aria-live="polite"></p>
     <fieldset><legend>全局阈值<span class="optional">可选</span></legend>
       <label for="rate-threshold">请求失败率<span class="metric-unit">http_req_failed</span></label><input id="rate-threshold" placeholder="rate&lt;0.01" spellcheck="false">
       <label for="p95-threshold">请求耗时（毫秒）<span class="metric-unit">http_req_duration</span></label><input id="p95-threshold" placeholder="p(95)&lt;200" spellcheck="false">
