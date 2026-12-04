@@ -40,6 +40,21 @@ func TestRunSelectsModelAndScenario(t *testing.T) {
 		plan.Scenario != "orders" || plan.ScenarioVersion != "v2" || plan.MaxIterations != 3000 {
 		t.Fatalf("unexpected timed plan: %+v", plan)
 	}
+	arrival := append(base, "--executor", "constant-arrival-rate", "--rate", "5", "--time-unit", "500ms",
+		"--pre-allocated-vus", "2", "--max-vus", "6", "--duration", "1m", "--threshold", "dropped_iterations=count==0")
+	if err := run(t.Context(), arrival); err != nil {
+		t.Fatal(err)
+	}
+	got := <-plans
+	if got.VUs != 0 || got.Iterations != 0 || got.Rate != 5 || got.TimeUnit != "500ms" || got.PreAllocatedVUs != 2 || got.MaxVUs != 6 ||
+		got.Duration != "1m0s" || len(got.Thresholds["dropped_iterations"]) != 1 || got.Thresholds["dropped_iterations"][0] != "count==0" {
+		t.Fatalf("unexpected arrival plan: %+v", got)
+	}
+	for _, flags := range [][]string{{"--vus", "3"}, {"--iterations", "1"}, {"--max-vus", "1"}, {"--time-unit", "0s"}} {
+		if err := run(t.Context(), append(arrival, flags...)); err == nil {
+			t.Errorf("accepted incompatible arrival options %v", flags)
+		}
+	}
 	if err := run(context.Background(), append(timed, "--iterations", "1")); err == nil {
 		t.Fatal("accepted an iteration target for a timed run")
 	}

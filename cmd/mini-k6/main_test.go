@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestRunCommandReportsRedirectAndFailure(t *testing.T) {
@@ -84,5 +85,20 @@ func TestRunCommandCanceledBeforeRequests(t *testing.T) {
 		if v, ok := result[key]; !ok || v != nil {
 			t.Errorf("%s = %v (present = %t), want null for an empty run", key, v, ok)
 		}
+	}
+}
+
+func TestArrivalCommandReportsPlannedRateAndDrops(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+	}))
+	defer target.Close()
+	var out, logs bytes.Buffer
+	code := run(t.Context(), []string{"run", "--url", target.URL, "--executor", "constant-arrival-rate",
+		"--rate", "40", "--pre-allocated-vus", "1", "--duration", "1s"}, &out, &logs)
+	var r report
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil || code != 0 || r.Status != "completed" ||
+		r.Rate != 40 || r.TimeUnit != "1s" || r.DroppedIterations <= 0 || r.Iterations != r.HTTPRequests || r.Iterations == 0 || r.FailedRequests != 0 {
+		t.Fatalf("code=%d summary=%+v stderr=%s err=%v", code, r, logs.String(), err)
 	}
 }

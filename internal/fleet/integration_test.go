@@ -64,6 +64,9 @@ func TestTwoWorkersCancelAndFlushPartialResults(t *testing.T) {
 	for _, plan := range []Plan{
 		{Nodes: []string{"a", "b"}, Executor: "shared-iterations", VUs: 2, Iterations: 100},
 		{Nodes: []string{"a", "b"}, Executor: "constant-vus", VUs: 2, Duration: "30s"},
+		{Nodes: []string{"a", "b"}, Executor: "constant-arrival-rate", PreAllocatedVUs: 2, MaxVUs: 2,
+			Rate: 20, TimeUnit: "1s", Duration: "30s", MaxIterations: 100,
+			Thresholds: map[string][]string{"dropped_iterations": {"count==0"}}},
 	} {
 		t.Run(plan.Executor, func(t *testing.T) { checkCancelAndFlush(t, plan) })
 	}
@@ -105,6 +108,10 @@ func checkCancelAndFlush(t *testing.T, plan Plan) {
 		t.Fatal(err)
 	}
 	report := fleet.waitFinal(t, id)
+	if plan.Executor == "constant-arrival-rate" && (report.Totals.DroppedIterations == nil ||
+		len(report.Thresholds) != 1 || report.Thresholds[0].Status != "not_evaluated") {
+		t.Fatalf("canceled arrival plan lost drop observations or evaluated a partial run: %+v", report)
+	}
 	if report.Status != "canceled" || !report.Complete || report.Totals.Iterations != 2 || report.Totals.Requests < 2 || requests.Load() != 4 {
 		t.Fatalf("server received %d, canceled run: %+v", requests.Load(), report)
 	}

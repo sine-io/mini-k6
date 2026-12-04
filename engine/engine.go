@@ -25,24 +25,29 @@ import (
 var ErrInvalidOptions = errors.New("invalid options")
 
 // Options sets a local HTTP request and its k6 workload. An empty Executor
-// selects shared-iterations. For constant-vus, Duration is the active period
+// selects shared-iterations. For timed workloads, Duration is the active period
 // and MaxIterations caps admitted iterations across the complete run.
 type Options struct {
-	URL           string
-	VUs           int64
-	Iterations    int64
-	Executor      string
-	Duration      time.Duration
-	MaxIterations int64
-	Request       Request
+	URL             string
+	VUs             int64
+	Iterations      int64
+	Executor        string
+	Duration        time.Duration
+	MaxIterations   int64
+	Rate            int64
+	TimeUnit        time.Duration
+	PreAllocatedVUs int64
+	MaxVUs          int64
+	Request         Request
 }
 
 // Summary contains all observations received before a run ended.
 type Summary struct {
-	Iterations      int64
-	HTTPRequests    int64
-	FailedRequests  int64
-	HTTPDurationP95 time.Duration
+	DroppedIterations int64
+	Iterations        int64
+	HTTPRequests      int64
+	FailedRequests    int64
+	HTTPDurationP95   time.Duration
 }
 
 func (o Options) k6Options() (lib.Options, error) {
@@ -71,17 +76,61 @@ func (o Options) k6Options() (lib.Options, error) {
 	}, nil
 }
 
+// ArrivalSlots returns the number of global start slots before the duration
+// deadline. k6 calculates a nanosecond timer period from the reciprocal rate.
+func ArrivalSlots(rate int64, timeUnit, duration time.Duration) (int64, error) {
+	if timeUnit == 0 {
+		timeUnit = time.Second
+	}
+	if rate <= 0 || timeUnit < 0 || duration <= 0 || rate > int64(timeUnit) {
+		return 0, fmt.Errorf("%w: positive rate, time unit and duration with at least 1ns between arrivals are required", ErrInvalidOptions)
+	}
+	period := executor.ArrivalInterval(rate, timeUnit)
+	if period <= 0 {
+		return 0, fmt.Errorf("%w: arrival period overflows the k6 timer", ErrInvalidOptions)
+	}
+	slots := int64((duration-1)/period) + 1
+	if slots > 1_000_000 {
+		return 0, fmt.Errorf("%w: arrival schedule exceeds 1000000 slots", ErrInvalidOptions)
+	}
+	return slots, nil
+}
+
+func (o Options) vuLimit() int64 {
+	if o.Executor == "constant-arrival-rate" {
+		if o.MaxVUs == 0 {
+			return o.PreAllocatedVUs
+		}
+		return o.MaxVUs
+	}
+	return o.VUs
+}
+
+func (o Options) timed() bool {
+	return o.Executor == "constant-arrival-rate" || o.Executor == "constant-vus"
+}
+
+func (o Options) countLimit() int64 {
+	if o.timed() {
+		return o.MaxIterations
+	}
+	return o.Iterations
+}
+
 func (o Options) scenario() (lib.ExecutorConfig, error) {
 	// The scheduler allocates a buffered channel of two-word VU interfaces.
 	const vuSlotBytes = 2 * (strconv.IntSize / 8)
-	if o.VUs > math.MaxInt/vuSlotBytes {
+	if o.vuLimit() > math.MaxInt/vuSlotBytes {
 		return nil, fmt.Errorf("%w: VU pool size overflows the platform address space", ErrInvalidOptions)
+	}
+	if o.Executor != "constant-arrival-rate" && (o.Rate != 0 || o.TimeUnit != 0 || o.MaxVUs != 0 || o.PreAllocatedVUs != 0) {
+		return nil, fmt.Errorf("%w: arrival parameters require constant-arrival-rate", ErrInvalidOptions)
 	}
 	var cfg lib.ExecutorConfig
 	switch o.Executor {
 	case "", "shared-iterations":
 		if o.Duration != 0 || o.MaxIterations != 0 {
-			return nil, fmt.Errorf("%w: duration and max iterations apply only to constant-vus", ErrInvalidOptions)
+			return nil, fmt.Errorf("%w: duration and max iterations require a timed executor", ErrInvalidOptions)
 		}
 		sc := executor.NewSharedIterationsConfig(lib.DefaultScenarioName)
 		sc.VUs = null.IntFrom(o.VUs)
@@ -92,14 +141,30 @@ func (o Options) scenario() (lib.ExecutorConfig, error) {
 			return nil, fmt.Errorf("%w: constant-vus requires a request budget of at least the number of VUs and no fixed iteration count", ErrInvalidOptions)
 		}
 		sc := executor.NewConstantVUsConfig(lib.DefaultScenarioName)
-		if o.Duration > math.MaxInt64-sc.GetGracefulStop() {
-			return nil, fmt.Errorf("%w: duration plus graceful stop overflows", ErrInvalidOptions)
-		}
 		sc.VUs = null.IntFrom(o.VUs)
 		sc.Duration = types.NullDurationFrom(o.Duration)
 		cfg = sc
+	case "constant-arrival-rate":
+		if o.Iterations != 0 || o.VUs != 0 || o.PreAllocatedVUs <= 0 || o.MaxIterations <= 0 {
+			return nil, fmt.Errorf("%w: constant-arrival-rate requires positive preallocated VUs and request budget; iterations and vus must be omitted", ErrInvalidOptions)
+		}
+		if _, err := ArrivalSlots(o.Rate, o.TimeUnit, o.Duration); err != nil {
+			return nil, err
+		}
+		sc := executor.NewConstantArrivalRateConfig(lib.DefaultScenarioName)
+		sc.Rate = null.IntFrom(o.Rate)
+		if o.TimeUnit != 0 {
+			sc.TimeUnit = types.NullDurationFrom(o.TimeUnit)
+		}
+		sc.Duration = types.NullDurationFrom(o.Duration)
+		sc.PreAllocatedVUs = null.IntFrom(o.PreAllocatedVUs)
+		sc.MaxVUs = null.IntFrom(o.vuLimit())
+		cfg = sc
 	default:
 		return nil, fmt.Errorf("%w: unknown executor %q", ErrInvalidOptions, o.Executor)
+	}
+	if o.Duration > math.MaxInt64-cfg.GetGracefulStop() {
+		return nil, fmt.Errorf("%w: duration plus graceful stop overflows", ErrInvalidOptions)
 	}
 	if err := errors.Join(cfg.Validate()...); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidOptions, err)
@@ -122,21 +187,21 @@ func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Con
 		return Summary{}, err
 	}
 
-	count := opts.Iterations
-	timed := opts.Executor == "constant-vus"
-	if timed {
-		count = opts.MaxIterations
-	}
+	count := opts.countLimit()
+	timed := opts.timed()
 	if shard != nil || timed {
 		options.MaxRedirects = null.IntFrom(0)
 	}
+	var tuple *lib.ExecutionTuple
 	if shard != nil {
-		segment, sequence, tuple, err := shard.parse(opts.VUs)
+		options.ExecutionSegment, options.ExecutionSegmentSequence, tuple, err = shard.parse(opts.vuLimit())
 		if err != nil {
 			return Summary{}, err
 		}
-		options.ExecutionSegment, options.ExecutionSegmentSequence = segment, sequence
-		_, count = allocate(opts.VUs, count, tuple)
+		_, count = allocate(opts.vuLimit(), count, tuple)
+	}
+	if err := opts.checkArrivalTimer(tuple); err != nil {
+		return Summary{}, err
 	}
 
 	registry := metrics.NewRegistry()
@@ -167,7 +232,7 @@ func run(ctx context.Context, opts Options, shard *Shard, ready func(context.Con
 	defer abort(context.Canceled)
 	var stream *batchStream
 	if observe != nil {
-		stream = &batchStream{observe: observe, abort: abort, lastFlush: time.Now()}
+		stream = &batchStream{reportDrops: opts.Executor == "constant-arrival-rate", observe: observe, abort: abort, lastFlush: time.Now()}
 	}
 	result := make(chan Summary, 1)
 	go func() { result <- summarize(samples, pre.BuiltinMetrics, stream) }()
@@ -210,7 +275,7 @@ func summarize(samples <-chan metrics.SampleContainer, builtin *metrics.BuiltinM
 		values := batch.GetSamples()
 		for _, s := range values {
 			switch s.Metric {
-			case builtin.Iterations, builtin.HTTPReqs, builtin.HTTPReqFailed, builtin.HTTPReqDuration:
+			case builtin.DroppedIterations, builtin.Iterations, builtin.HTTPReqs, builtin.HTTPReqFailed, builtin.HTTPReqDuration:
 				s.Metric.Sink.Add(s)
 			}
 		}
@@ -222,9 +287,10 @@ func summarize(samples <-chan metrics.SampleContainer, builtin *metrics.BuiltinM
 		stream.flush()
 	}
 	return Summary{
-		Iterations:      int64(builtin.Iterations.Sink.(*metrics.CounterSink).Value),
-		HTTPRequests:    int64(builtin.HTTPReqs.Sink.(*metrics.CounterSink).Value),
-		FailedRequests:  builtin.HTTPReqFailed.Sink.(*metrics.RateSink).Trues,
-		HTTPDurationP95: metrics.ToD(builtin.HTTPReqDuration.Sink.(*metrics.TrendSink).P(0.95)),
+		DroppedIterations: int64(builtin.DroppedIterations.Sink.(*metrics.CounterSink).Value),
+		Iterations:        int64(builtin.Iterations.Sink.(*metrics.CounterSink).Value),
+		HTTPRequests:      int64(builtin.HTTPReqs.Sink.(*metrics.CounterSink).Value),
+		FailedRequests:    builtin.HTTPReqFailed.Sink.(*metrics.RateSink).Trues,
+		HTTPDurationP95:   metrics.ToD(builtin.HTTPReqDuration.Sink.(*metrics.TrendSink).P(0.95)),
 	}
 }

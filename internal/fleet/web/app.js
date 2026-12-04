@@ -11,7 +11,7 @@ const statuses = {
   passed: "通过", not_evaluated: "未评估",
 };
 const liveStates = new Set(["preparing", "running", "canceling"]);
-const loadModels = { "shared-iterations": "共享迭代", "constant-vus": "固定并发" };
+const loadModels = { "shared-iterations": "共享迭代", "constant-vus": "固定并发", "constant-arrival-rate": "固定到达率" };
 let session = null;
 let page = 0;
 let nodes = [];
@@ -192,10 +192,19 @@ function updateCapabilities() {
 }
 
 function updateModelFields() {
-  const timed = byId("executor").value === "constant-vus";
-  byId("iterations-field").hidden = byId("iterations").disabled = timed;
-  byId("duration-field").hidden = byId("duration").disabled = !timed;
-  byId("budget-field").hidden = byId("max-iterations").disabled = !timed;
+  const executor = byId("executor").value;
+  const arrival = executor === "constant-arrival-rate";
+  const timed = arrival || executor === "constant-vus";
+  const fields = {
+    iterations: !timed, vus: !arrival, duration: timed, "max-iterations": timed,
+    rate: arrival, "time-unit": arrival, "pre-allocated-vus": arrival, "max-vus": arrival,
+  };
+  for (const [id, visible] of Object.entries(fields)) {
+    const input = byId(id);
+    input.disabled = input.closest("label").hidden = !visible;
+  }
+  const drops = byId("drops-threshold");
+  drops.disabled = drops.hidden = drops.labels[0].hidden = !arrival;
 }
 
 function displayHistory() {
@@ -230,9 +239,16 @@ function displayDetail(run) {
   byId("run-id").textContent = run.id;
   const info = ["创建于 " + formatDate(run.created_at)];
   const plan = run.plan;
-  const timed = plan?.executor === "constant-vus";
+  const arrival = plan?.executor === "constant-arrival-rate";
+  const timed = arrival || plan?.executor === "constant-vus";
   if (plan) {
-    info.push(loadModels[plan.executor || "shared-iterations"], formatNumber(plan.vus) + " VU");
+    info.push(loadModels[plan.executor || "shared-iterations"]);
+    if (arrival) {
+      info.push("目标 " + formatNumber(plan.rate) + " 次迭代 / " + plan.time_unit,
+        "预分配 " + formatNumber(plan.pre_allocated_vus) + " VU", "最大 " + formatNumber(plan.max_vus) + " VU");
+    } else {
+      info.push(formatNumber(plan.vus) + " VU");
+    }
     info.push(timed ? "持续 " + plan.duration : "计划 " + formatNumber(plan.iterations) + " 轮");
     if (timed && plan.max_iterations) info.push("迭代上限 " + formatNumber(plan.max_iterations));
     if (plan.scenario) info.push("场景 " + [plan.scenario, plan.scenario_version].filter(Boolean).join(" · "));
@@ -246,19 +262,23 @@ function displayDetail(run) {
     ["请求失败率", typeof rate === "number" ? formatNumber(rate * 100, "%") : "—"],
     ["请求耗时 p95", formatNumber(t.http_req_duration_p95_ms, " ms")],
   ];
+  if (arrival) metrics.push(["丢弃迭代", formatNumber(t.dropped_iterations)]);
   byId("metrics").replaceChildren(...metrics.map(([name, value]) => {
     const box = el("div", null, "metric");
     box.append(el("span", name), el("strong", value));
     return box;
   }));
   byId("allocation-heading").textContent = timed ? "分配 VU / 完成迭代" : "完成 / 分配迭代";
+  if (arrival) byId("allocation-heading").textContent = "VU 上限 / 完成迭代";
+  byId("drops-heading").hidden = !arrival;
   byId("shards").replaceChildren(...(run.nodes || []).map((node) => {
     const tr = el("tr");
     const state = el("td");
     state.append(badge(node.status));
     const allocation = timed ? formatNumber(node.allocated_vus) + " VU / " + formatNumber(node.iterations) : formatNumber(node.iterations) + " / " + formatNumber(node.expected_iterations);
-    tr.append(el("td", node.node), state, el("td", allocation),
-      el("td", node.error || (node.complete ? "已收齐" : "未收齐")));
+    tr.append(el("td", node.node), state, el("td", allocation));
+    if (arrival) tr.append(el("td", formatNumber(node.dropped_iterations)));
+    tr.append(el("td", node.error || (node.complete ? "已收齐" : "未收齐")));
     return tr;
   }));
   const rules = run.thresholds || [];
@@ -362,29 +382,40 @@ byId("new-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (submittingSession === session) return;
   const chosen = selectedNodes().map((node) => node.node);
-  const vus = byId("vus").valueAsNumber;
   const executor = byId("executor").value;
   const scenario = byId("scenario").selectedOptions[0];
   if (!chosen.length || !executor || !scenario) return;
-  const plan = { nodes: chosen, vus, executor };
+  const plan = { nodes: chosen, executor };
+  if (executor === "constant-arrival-rate") {
+    plan.rate = byId("rate").valueAsNumber;
+    plan.time_unit = byId("time-unit").value.trim();
+    plan.pre_allocated_vus = byId("pre-allocated-vus").valueAsNumber;
+    plan.max_vus = byId("max-vus").valueAsNumber;
+    if (plan.max_vus < plan.pre_allocated_vus) {
+      message("form-error", "最大 VU 应大于或等于预分配 VU。");
+      return;
+    }
+  } else {
+    plan.vus = byId("vus").valueAsNumber;
+  }
   if (scenario.value !== "default") {
     plan.scenario = scenario.value;
     plan.scenario_version = scenario.dataset.version;
   }
-  if (executor === "constant-vus") {
+  if (executor !== "shared-iterations") {
     plan.duration = byId("duration").value.trim();
     if (byId("max-iterations").value) plan.max_iterations = byId("max-iterations").valueAsNumber;
   } else {
     plan.iterations = byId("iterations").valueAsNumber;
-    if (plan.iterations < vus) {
+    if (plan.iterations < plan.vus) {
       message("form-error", "总迭代数应大于或等于虚拟用户数。");
       return;
     }
   }
   const thresholds = {};
-  for (const [input, name] of [["rate-threshold", "http_req_failed"], ["p95-threshold", "http_req_duration"]]) {
+  for (const [input, name] of [["rate-threshold", "http_req_failed"], ["p95-threshold", "http_req_duration"], ["drops-threshold", "dropped_iterations"]]) {
     const value = byId(input).value.trim();
-    if (value) thresholds[name] = [value];
+    if (!byId(input).disabled && value) thresholds[name] = [value];
   }
   if (Object.keys(thresholds).length) plan.thresholds = thresholds;
   const active = session;

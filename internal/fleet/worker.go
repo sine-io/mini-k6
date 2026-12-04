@@ -41,7 +41,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		cfg.MaxDuration = DefaultMaxDuration
 	}
 	if cfg.MaxDuration < time.Second {
-		return errors.New("maximum constant-vus duration must be at least 1s")
+		return errors.New("maximum run duration must be at least 1s")
 	}
 	scenarios, err := loadWorkerScenarios(cfg.Target, cfg.ScenariosFile)
 	if err != nil {
@@ -58,7 +58,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	node := Poll{
 		Identity:  Identity{Node: cfg.Node, Session: session.String()},
 		Version:   Protocol,
-		Executors: []string{"shared-iterations", "constant-vus"},
+		Executors: []string{"shared-iterations", "constant-vus", arrivalExecutor},
 		Scenarios: make(map[string]ScenarioInfo, len(scenarios)),
 		MaxVUs:    cfg.MaxVUs, MaxIterations: cfg.MaxIterations, MaxDuration: cfg.MaxDuration.String(),
 	}
@@ -252,26 +252,19 @@ func (w *workerRun) execute(ctx, reportCtx context.Context, api *client, cfg Wor
 }
 
 func workerLoadOptions(cfg WorkerConfig, cmd Command) (engine.Options, error) {
-	opts := engine.Options{VUs: cmd.VUs, Iterations: cmd.Iterations, Executor: cmd.Executor, MaxIterations: cmd.MaxIterations}
-	if cmd.VUs <= 0 || cmd.VUs > MaxVUs {
-		return opts, errors.New("invalid global VU count")
+	plan := Plan{Executor: cmd.Executor, VUs: cmd.VUs, Iterations: cmd.Iterations, Duration: cmd.Duration, MaxIterations: cmd.MaxIterations,
+		Rate: cmd.Rate, TimeUnit: cmd.TimeUnit, PreAllocatedVUs: cmd.PreAllocatedVUs, MaxVUs: cmd.MaxVUs}
+	if err := plan.normalize(); err != nil {
+		return engine.Options{}, err
 	}
-	switch cmd.Executor {
-	case "", "shared-iterations":
-		if cmd.Iterations < cmd.VUs || cmd.Iterations > MaxIterations || cmd.Duration != "" || cmd.MaxIterations != 0 {
-			return opts, errors.New("invalid global shared-iterations workload")
+	opts := plan.engineOptions()
+	if plan.timed() {
+		if cmd.MaxIterations <= 0 {
+			return opts, errors.New("timed assignment must specify an iteration ceiling")
 		}
-	case "constant-vus":
-		duration, err := time.ParseDuration(cmd.Duration)
-		if err != nil || duration < time.Second || duration > cfg.MaxDuration {
-			return opts, errors.New("duration is invalid or exceeds worker duration limit")
+		if opts.Duration > cfg.MaxDuration {
+			return opts, errors.New("duration exceeds worker duration limit")
 		}
-		if cmd.Iterations != 0 || cmd.MaxIterations < 1 || cmd.MaxIterations > MaxIterations {
-			return opts, errors.New("invalid global constant-vus workload")
-		}
-		opts.Duration = duration
-	default:
-		return opts, errors.New("unsupported executor")
 	}
 	vus, iterations, err := engine.AllocationFor(opts, cmd.Shard)
 	if err != nil {

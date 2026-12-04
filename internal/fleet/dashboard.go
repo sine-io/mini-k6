@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -113,27 +114,31 @@ func writeDashboardEvents(out io.Writer, report Report, batches []timedBatch) er
 		"http_req_duration": {"type": "trend", "contains": "time"}, "http_req_failed": {"type": "rate"},
 		"http_reqs": {"type": "counter"}, "iterations": {"type": "counter"}, "time": {"type": "gauge", "contains": "time"},
 	}
+	includeDrops := report.Plan.Executor == "constant-arrival-rate"
+	if includeDrops {
+		metricDefs["dropped_iterations"] = map[string]string{"type": "counter"}
+	}
 	for _, e := range []dashboardEvent{{"config", cfg}, {"param", params}, {"metric", metricDefs}} {
 		if err := enc.Encode(e); err != nil {
 			return err
 		}
 	}
 	if !start.IsZero() {
-		if err := emit("start", dashboardClock(start)); err != nil {
+		if err := emit("start", dashboardClock(start, includeDrops)); err != nil {
 			return err
 		}
 	}
 	for i := range windows {
 		at := base.Add(time.Duration(i) * step)
-		if err := emit("snapshot", dashboardRows(&windows[i], at, step)); err != nil {
+		if err := emit("snapshot", dashboardRows(&windows[i], at, step, includeDrops)); err != nil {
 			return err
 		}
 	}
 	if !last.IsZero() {
-		if err := emit("stop", dashboardClock(last)); err != nil {
+		if err := emit("stop", dashboardClock(last, includeDrops)); err != nil {
 			return err
 		}
-		if err := emit("cumulative", dashboardRows(&total, last, width)); err != nil {
+		if err := emit("cumulative", dashboardRows(&total, last, width, includeDrops)); err != nil {
 			return err
 		}
 	}
@@ -145,12 +150,16 @@ func writeDashboardEvents(out io.Writer, report Report, batches []timedBatch) er
 
 // The frontend indexes rows by metric name in lexical order and columns by param.aggregates.
 // Empty arrays represent missing measurements. Counter zero is a valid observation.
-func dashboardClock(at time.Time) [][]float64 {
-	return [][]float64{{}, {}, {}, {}, {float64(at.UnixMilli())}}
+func dashboardClock(at time.Time, includeDrops bool) [][]float64 {
+	rows := [][]float64{{}, {}, {}, {}, {float64(at.UnixMilli())}}
+	if includeDrops {
+		rows = slices.Insert(rows, 0, []float64{})
+	}
+	return rows
 }
 
-func dashboardRows(a *aggregate, at time.Time, period time.Duration) [][]float64 {
-	rows := dashboardClock(at)
+func dashboardRows(a *aggregate, at time.Time, period time.Duration, includeDrops bool) [][]float64 {
+	rows := dashboardClock(at, false)
 	if !a.durations.IsEmpty() {
 		f := a.durations.Format(period)
 		rows[0] = []float64{f["avg"], f["max"], f["med"], f["min"], f["p(90)"], f["p(95)"], a.durations.P(.99)}
@@ -160,6 +169,9 @@ func dashboardRows(a *aggregate, at time.Time, period time.Duration) [][]float64
 	}
 	rows[2] = []float64{a.requests.Value, a.requests.Rate(period)}
 	rows[3] = []float64{a.iterations.Value, a.iterations.Rate(period)}
+	if includeDrops {
+		rows = slices.Insert(rows, 0, []float64{a.dropped.Value, a.dropped.Rate(period)})
+	}
 	return rows
 }
 
@@ -188,7 +200,12 @@ func dashboardConfig(report Report, windowCount int, step time.Duration) map[str
 	}
 	info := []string{fmt.Sprintf("运行 %s · 状态 %s · %s。", report.ID, report.Status, integrity)}
 	plan := report.Plan
-	if plan.Executor == "constant-vus" {
+	if plan.Executor == "constant-arrival-rate" {
+		info = append(info, fmt.Sprintf("目标每 %s 启动 %d 次迭代，计划时长 %s，已完成 %d 轮、已接收 %d 次 HTTP 请求。", plan.TimeUnit, plan.Rate, plan.Duration, report.Totals.Iterations, report.Totals.Requests))
+		if dropped := report.Totals.DroppedIterations; dropped != nil {
+			info = append(info, fmt.Sprintf("丢弃迭代 %d 轮。", *dropped))
+		}
+	} else if plan.Executor == "constant-vus" {
 		info = append(info, fmt.Sprintf("固定并发 %d VU，计划时长 %s，实际完成 %d 轮。", plan.VUs, plan.Duration, report.Totals.Iterations))
 	} else if plan.Iterations > 0 {
 		info = append(info, fmt.Sprintf("共享迭代 %d VU，实际完成 %d / %d 轮。", plan.VUs, report.Totals.Iterations, plan.Iterations))

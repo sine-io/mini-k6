@@ -101,3 +101,28 @@ func TestDashboardEmptyAndShortReports(t *testing.T) {
 		t.Fatal("single real point must produce a summary-only report")
 	}
 }
+
+func TestArrivalDashboardIncludesDropOnlyWindows(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC)
+	report := Report{Plan: Plan{Executor: "constant-arrival-rate", Rate: 20, TimeUnit: "1s", Duration: "30s"}, CreatedAt: t0,
+		Totals: Totals{Iterations: 1, Requests: 1, DroppedIterations: new(int64(7))}}
+	events := unpackReport(t, report, []timedBatch{
+		{At: t0, Batch: engine.Batch{DroppedIterations: 7}},
+		{At: t0.Add(time.Second), Batch: engine.Batch{Iterations: 1, Requests: 1, Durations: []float64{10}}},
+	})
+	if !strings.Contains(string(events["metric"][0]), "dropped_iterations") || !strings.Contains(string(events["config"][0]), "丢弃迭代 7") {
+		t.Fatal("missing drop metric or metadata")
+	}
+	for _, event := range []string{"start", "stop", "snapshot", "cumulative"} {
+		var rows [][]float64
+		if err := json.Unmarshal(events[event][0], &rows); err != nil || len(rows) != 6 || len(rows[5]) != 1 {
+			t.Fatalf("%s: %v %v", event, rows, err)
+		}
+		if event == "snapshot" && (rows[0][0] != 7 || rows[3][0] != 0) {
+			t.Fatalf("drop-only window: %v", rows)
+		}
+		if event == "cumulative" && (rows[0][0] != 7 || rows[3][0] != 1 || rows[4][0] != 1) {
+			t.Fatalf("cumulative: %v", rows)
+		}
+	}
+}

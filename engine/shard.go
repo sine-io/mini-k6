@@ -23,11 +23,12 @@ type Shard struct {
 
 // Batch carries increments since the preceding batch and the original k6 durations in milliseconds.
 type Batch struct {
-	Iterations  int64     `json:"iterations"`
-	Requests    int64     `json:"requests"`
-	Failures    int64     `json:"failures"`
-	RateSamples int64     `json:"rate_samples"`
-	Durations   []float64 `json:"durations_ms"`
+	DroppedIterations int64     `json:"dropped_iterations,omitempty"`
+	Iterations        int64     `json:"iterations"`
+	Requests          int64     `json:"requests"`
+	Failures          int64     `json:"failures"`
+	RateSamples       int64     `json:"rate_samples"`
+	Durations         []float64 `json:"durations_ms"`
 }
 
 // Allocation returns the shard's VUs and iterations using k6's shared-iterations resegmentation.
@@ -36,26 +37,81 @@ func Allocation(vus, iterations int64, shard Shard) (localVUs, localIterations i
 }
 
 // AllocationFor returns the VU allocation and either the assigned shared
-// iterations or the local hard cap on iterations for constant-vus.
+// iterations or the local request ceiling for a timed executor. Arrival plans
+// return the maximum VUs, including VUs k6 can allocate during the run.
 func AllocationFor(opts Options, shard Shard) (localVUs, localIterations int64, err error) {
 	if _, err := opts.scenario(); err != nil {
 		return 0, 0, err
 	}
-	_, _, tuple, err := shard.parse(opts.VUs)
+	_, _, tuple, err := shard.parse(opts.vuLimit())
 	if err != nil {
 		return 0, 0, err
 	}
-	count := opts.Iterations
-	if opts.Executor == "constant-vus" {
-		count = opts.MaxIterations
+	if err := opts.checkArrivalTimer(tuple); err != nil {
+		return 0, 0, err
 	}
-	localVUs, localIterations = allocate(opts.VUs, count, tuple)
+	localVUs, localIterations = allocate(opts.vuLimit(), opts.countLimit(), tuple)
 	return localVUs, localIterations, nil
+}
+
+// ArrivalSlotLimit bounds the number of start or drop observations a worker
+// may produce, including a final tick racing with k6's duration deadline.
+// k6 stripes the global timer indices after resegmenting by maximum VUs.
+func ArrivalSlotLimit(opts Options, shard Shard) (int64, error) {
+	slots, err := ArrivalSlots(opts.Rate, opts.TimeUnit, opts.Duration)
+	if err != nil {
+		return 0, err
+	}
+	if opts.Executor != "constant-arrival-rate" || opts.vuLimit() < 1 {
+		return 0, fmt.Errorf("%w: arrival executor and positive maximum VUs required", ErrInvalidOptions)
+	}
+	_, _, tuple, err := shard.parse(opts.vuLimit())
+	if err != nil {
+		return 0, err
+	}
+	if err := opts.checkArrivalTimer(tuple); err != nil {
+		return 0, err
+	}
+	_, limit := allocate(opts.vuLimit(), slots+1, tuple)
+	return limit, nil
+}
+
+// k6 sets a timer for the next global index even if its deadline lies after
+// the run duration. Check the first such index, including a possible tick
+// exactly on the boundary. A nil tuple means the full, unsharded sequence.
+func (o Options) checkArrivalTimer(tuple *lib.ExecutionTuple) error {
+	if o.Executor != "constant-arrival-rate" {
+		return nil
+	}
+	unit := o.TimeUnit
+	if unit == 0 {
+		unit = time.Second
+	}
+	period := executor.ArrivalInterval(o.Rate, unit)
+	afterEnd := int64(o.Duration/period) + 1
+	next := afterEnd
+	if tuple != nil {
+		if tuple.ScaleInt64(o.vuLimit()) == 0 {
+			return nil
+		}
+		stripe, err := tuple.GetNewExecutionTupleFromValue(o.vuLimit())
+		if err != nil {
+			return err
+		}
+		index := lib.NewSegmentedIndex(stripe)
+		index.GoTo(afterEnd) // SegmentedIndex is one-based; the native timer is zero-based.
+		_, next = index.Next()
+		next--
+	}
+	if next > math.MaxInt64/int64(period) {
+		return fmt.Errorf("%w: striped arrival deadline overflows the k6 timer", ErrInvalidOptions)
+	}
+	return nil
 }
 
 func allocate(vus, iterations int64, tuple *lib.ExecutionTuple) (int64, int64) {
 	// Resegment the budget on exactly those nodes that receive VUs. Both
-	// constant-vus and shared-iterations scale their VUs through the same tuple.
+	// arrival plans and closed models scale their VUs through the same tuple.
 	cfg := executor.SharedIterationsConfig{VUs: null.IntFrom(vus), Iterations: null.IntFrom(iterations)}
 	return cfg.GetVUs(tuple), cfg.GetIterations(tuple)
 }
@@ -110,11 +166,12 @@ func RunShard(ctx context.Context, opts Options, shard Shard, ready func(context
 // The single consumer forwards whole k6 sample containers. Each HTTP trail holds its
 // request count, status judgment and duration. Iteration completion arrives separately.
 type batchStream struct {
-	observe   func(Batch) error
-	abort     func(error)
-	pending   Batch
-	lastFlush time.Time
-	err       error
+	reportDrops bool
+	observe     func(Batch) error
+	abort       func(error)
+	pending     Batch
+	lastFlush   time.Time
+	err         error
 }
 
 const batchSize = 128
@@ -125,6 +182,10 @@ func (s *batchStream) add(values []metrics.Sample, builtin *metrics.BuiltinMetri
 	}
 	for _, v := range values {
 		switch v.Metric {
+		case builtin.DroppedIterations:
+			if s.reportDrops {
+				s.pending.DroppedIterations += int64(v.Value)
+			}
 		case builtin.Iterations:
 			s.pending.Iterations += int64(v.Value)
 		case builtin.HTTPReqs:
@@ -144,13 +205,13 @@ func (s *batchStream) add(values []metrics.Sample, builtin *metrics.BuiltinMetri
 		}
 	}
 	// The scheduler also emits VU samples once a second between requests.
-	if s.pending.Iterations >= batchSize || len(s.pending.Durations) >= batchSize || time.Since(s.lastFlush) >= time.Second {
+	if s.pending.DroppedIterations >= batchSize || s.pending.Iterations >= batchSize || len(s.pending.Durations) >= batchSize || time.Since(s.lastFlush) >= time.Second {
 		s.flush()
 	}
 }
 
 func (s *batchStream) flush() {
-	if s.err != nil || (s.pending.Iterations == 0 && s.pending.Requests == 0) {
+	if s.err != nil || (s.pending.Iterations == 0 && s.pending.Requests == 0 && s.pending.DroppedIterations == 0) {
 		return
 	}
 	if err := s.observe(s.pending); err != nil {

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"math/big"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -10,6 +11,7 @@ import (
 	"github.com/sine-io/mini-k6/internal/execution"
 	"github.com/sine-io/mini-k6/internal/ui/pb"
 	"github.com/sine-io/mini-k6/lib"
+	"github.com/sine-io/mini-k6/lib/types"
 )
 
 // handleInterrupt returns true if err is InterruptError and if so it
@@ -140,6 +142,42 @@ func trackProgress(
 		}
 		progressBar.Modify(status, constProg)
 	}
+}
+
+// getScaledArrivalRate returns a rational number containing the scaled value of
+// the given rate over the given period. This should generally be the first
+// function that's called, before we do any calculations with the users-supplied
+// rates in the arrival-rate executors.
+func getScaledArrivalRate(es *lib.ExecutionSegment, rate int64, period time.Duration) *big.Rat {
+	return es.InPlaceScaleRat(big.NewRat(rate, int64(period)))
+}
+
+// getTickerPeriod is just a helper function that returns the ticker interval
+// we need for given arrival-rate parameters.
+//
+// It's possible for this function to return a zero duration (i.e. valid=false)
+// and 0 isn't a valid ticker period. This happens so we don't divide by 0 when
+// the arrival-rate period is 0. This case has to be handled separately.
+func getTickerPeriod(scaledArrivalRate *big.Rat) types.NullDuration {
+	if scaledArrivalRate.Sign() == 0 {
+		return types.NewNullDuration(0, false)
+	}
+	// Basically, the ticker rate is time.Duration(1/arrivalRate). Considering
+	// that time.Duration is represented as int64 nanoseconds, no meaningful
+	// precision is likely to be lost here...
+	result, _ := new(big.Rat).Inv(scaledArrivalRate).Float64()
+	return types.NewNullDuration(time.Duration(result), true)
+}
+
+// ArrivalInterval exposes the k6 timer period for validating an arrival schedule.
+func ArrivalInterval(rate int64, timeUnit time.Duration) time.Duration {
+	return getTickerPeriod(big.NewRat(rate, int64(timeUnit))).TimeDuration()
+}
+
+// getArrivalRatePerSec returns the iterations per second rate.
+func getArrivalRatePerSec(scaledArrivalRate *big.Rat) *big.Rat {
+	perSecRate := big.NewRat(int64(time.Second), 1)
+	return perSecRate.Mul(perSecRate, scaledArrivalRate)
 }
 
 // TODO: Refactor this, maybe move all scenario things to an embedded struct?

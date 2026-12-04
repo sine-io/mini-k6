@@ -214,10 +214,15 @@ func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*f
 	// With no explicit timed ceiling, use the largest whole per-VU allowance
 	// every assigned worker can support, within the global request limit.
 	perVU := int64(MaxIterations)
+	globalVUs := plan.maxVUs()
+	duration, _ := time.ParseDuration(plan.Duration)
 	for i, name := range plan.Nodes {
 		m, ok := c.members[name]
-		if !ok || now.Sub(m.lastSeen) >= c.lease || !slices.Contains(m.Executors, plan.Executor) {
-			return nil, fmt.Errorf("worker %q is unavailable or does not support %s", name, plan.Executor)
+		if !ok || now.Sub(m.lastSeen) >= c.lease {
+			return nil, fmt.Errorf("worker %q is offline", name)
+		}
+		if !slices.Contains(m.Executors, plan.Executor) {
+			return nil, fmt.Errorf("worker %q does not support executor %s", name, plan.Executor)
 		}
 		if run.nodes[name] != nil {
 			return nil, errors.New("duplicate worker")
@@ -230,7 +235,7 @@ func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*f
 		run.scenario = info
 		plan.ScenarioVersion = info.Version
 		shard := engine.Shard{Segment: segs[i].String(), Sequence: sequence.String()}
-		vus, _, err := engine.Allocation(plan.VUs, plan.VUs, shard)
+		vus, _, err := engine.Allocation(globalVUs, globalVUs, shard)
 		if err != nil {
 			return nil, err
 		}
@@ -238,30 +243,26 @@ func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*f
 			return nil, fmt.Errorf("worker %q requires %d VUs, limit %d", name, vus, m.MaxVUs)
 		}
 		if plan.timed() {
-			duration, _ := time.ParseDuration(plan.Duration)
 			available, _ := time.ParseDuration(m.MaxDuration)
 			if duration > available {
 				return nil, fmt.Errorf("worker %q permits durations up to %s", name, available)
 			}
-			if vus > 0 {
+			if plan.MaxIterations == 0 && vus > 0 {
 				perVU = min(perVU, m.MaxIterations/vus)
 			}
 		}
 		run.nodes[name] = &assignedNode{session: m.Session, shard: shard, vus: vus}
 	}
-	count := plan.Iterations
-	if plan.timed() {
-		if plan.MaxIterations == 0 {
-			plan.MaxIterations = min(int64(MaxIterations), perVU*plan.VUs)
-		}
-		if plan.MaxIterations < plan.VUs {
+	if plan.Executor == "constant-vus" && plan.MaxIterations == 0 {
+		plan.MaxIterations = min(int64(MaxIterations), perVU*globalVUs)
+		if plan.MaxIterations < globalVUs {
 			return nil, errors.New("insufficient worker iteration budget")
 		}
-		count = plan.MaxIterations
 	}
+	opts := plan.engineOptions()
 	for _, name := range plan.Nodes {
 		s := run.nodes[name]
-		_, budget, err := engine.Allocation(plan.VUs, count, s.shard)
+		_, budget, err := engine.AllocationFor(opts, s.shard)
 		if err != nil {
 			return nil, err
 		}
@@ -269,6 +270,13 @@ func (c *Controller) create(plan Plan, rules []thresholdRule, now time.Time) (*f
 			return nil, fmt.Errorf("worker %q requires %d iterations, limit %d", name, budget, limit)
 		}
 		s.ledger = newStreamLedger(budget)
+		if plan.Executor == arrivalExecutor {
+			slotLimit, err := engine.ArrivalSlotLimit(opts, s.shard)
+			if err != nil {
+				return nil, err
+			}
+			s.ledger.slotLimit = &slotLimit
+		}
 		if !plan.timed() {
 			s.expected = &budget
 		}
@@ -367,6 +375,8 @@ func (c *Controller) poll(p Poll, now time.Time) (any, error) {
 		// Keep the default shared GET prepare command compatible with older workers.
 		if run.plan.timed() {
 			cmd.Executor, cmd.Duration, cmd.MaxIterations = run.plan.Executor, run.plan.Duration, run.plan.MaxIterations
+			cmd.Rate, cmd.TimeUnit = run.plan.Rate, run.plan.TimeUnit
+			cmd.PreAllocatedVUs, cmd.MaxVUs = run.plan.PreAllocatedVUs, run.plan.MaxVUs
 		}
 		if run.plan.Scenario != "default" {
 			cmd.Scenario, cmd.ScenarioVersion, cmd.ScenarioFingerprint = run.plan.Scenario, run.scenario.Version, run.scenario.Fingerprint
@@ -528,10 +538,13 @@ func (c *Controller) advance(now time.Time) error {
 }
 
 func (run *fleetRun) snapshot() Report {
-	report := Report{ScenarioFingerprint: run.scenario.Fingerprint, CreatedAt: run.createdAt, Plan: run.plan, ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals()}
+	report := Report{ScenarioFingerprint: run.scenario.Fingerprint, CreatedAt: run.createdAt, Plan: run.plan, ID: run.id, Status: run.status, Complete: true, Totals: run.all.totals(run.plan.Executor == "constant-arrival-rate")}
 	for _, name := range run.plan.Nodes {
 		s := run.nodes[name]
 		n := NodeReport{AllocatedVUs: &s.vus, Iterations: s.ledger.iterations, Requests: s.ledger.requests, Node: name, ExpectedIterations: s.expected, Complete: s.ledger.complete(), Status: "preparing"}
+		if run.plan.Executor == "constant-arrival-rate" {
+			n.DroppedIterations = new(s.ledger.dropped)
+		}
 		if s.end != nil {
 			n.LastSeq = &s.end.LastSeq
 			n.StartedAt = s.end.StartedAt

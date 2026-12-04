@@ -24,7 +24,7 @@ func TestGlobalTotalsMergeSamplesAndIgnoreRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := all.totals()
+	got := all.totals(false)
 	if got.Iterations != 100 || got.Requests != 100 || got.Failures != 1 || got.RateSamples != 100 ||
 		got.FailureRate == nil || *got.FailureRate != 0.01 || got.P95 == nil || *got.P95 != 1 {
 		t.Fatalf("global result = %+v, want 1%% failed and a pooled p95 of 1 ms", got)
@@ -35,7 +35,7 @@ func TestGlobalTotalsMergeSamplesAndIgnoreRetries(t *testing.T) {
 	if err := l.add(1, engine.Batch{Requests: 2, RateSamples: 1, Failures: 1, Durations: []float64{1, 101}}, &interpolated); err != nil {
 		t.Fatal(err)
 	}
-	got = interpolated.totals()
+	got = interpolated.totals(false)
 	if got.P95 == nil || *got.P95 != 96 || got.FailureRate == nil || *got.FailureRate != 1 {
 		t.Fatalf("want interpolated p95 of 96 and 1/1 evaluated samples failed, got %+v", got)
 	}
@@ -77,7 +77,7 @@ func TestLedgerRepairsGapsAfterEndAndRejectsConflicts(t *testing.T) {
 	if err := l.end(2); err != nil {
 		t.Fatal(err)
 	}
-	got := all.totals()
+	got := all.totals(false)
 	if !l.complete() || got.Requests != 1 || got.Iterations != 1 || *got.P95 != 10 {
 		t.Fatalf("repaired ledger complete=%t totals=%+v", l.complete(), got)
 	}
@@ -120,7 +120,7 @@ func TestLedgerRejectsInvalidSamplesWithoutMutation(t *testing.T) {
 	if err := l.end(1); err != nil {
 		t.Fatal(err)
 	}
-	got := all.totals()
+	got := all.totals(false)
 	if !l.complete() || got.Iterations != 2 || got.Requests != 2 || got.FailureRate != nil || got.P95 == nil || *got.P95 != 0 {
 		t.Fatalf("complete=%t totals=%+v", l.complete(), got)
 	}
@@ -141,7 +141,7 @@ func TestEmptyShardAndEmptyTotals(t *testing.T) {
 	if !l.complete() {
 		t.Fatal("empty shard not complete")
 	}
-	got := all.totals()
+	got := all.totals(false)
 	if got.FailureRate != nil || got.P95 != nil || got.Requests != 0 {
 		t.Fatalf("empty totals = %+v", got)
 	}
@@ -153,8 +153,8 @@ func TestBatchAcknowledgmentRequiresDurableWrite(t *testing.T) {
 	batch := engine.Batch{Iterations: 1, Requests: 1, RateSamples: 1, Durations: []float64{7}}
 	failure := errors.New("database write failed")
 	err := ledger.accept(1, batch, &total, func() error { return failure })
-	if !errors.Is(err, failure) || ledger.requests != 0 || total.totals().P95 != nil {
-		t.Fatalf("failed transaction changed metrics: %v %+v", err, total.totals())
+	if !errors.Is(err, failure) || ledger.requests != 0 || total.totals(false).P95 != nil {
+		t.Fatalf("failed transaction changed metrics: %v %+v", err, total.totals(false))
 	}
 	writes := 0
 	for range 2 {
@@ -163,7 +163,46 @@ func TestBatchAcknowledgmentRequiresDurableWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if writes != 1 || total.totals().Requests != 1 {
-		t.Fatalf("writes=%d, totals=%+v", writes, total.totals())
+	if writes != 1 || total.totals(false).Requests != 1 {
+		t.Fatalf("writes=%d, totals=%+v", writes, total.totals(false))
+	}
+}
+
+func TestArrivalLedgerDeduplicatesDropsAndBoundsSchedule(t *testing.T) {
+	var all aggregate
+	ledger := newStreamLedger(2)
+	ledger.slotLimit = new(int64(6))
+	dropped := engine.Batch{DroppedIterations: 5}
+	for range 2 {
+		if err := ledger.add(1, dropped, &all); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ledger.add(1, engine.Batch{DroppedIterations: 4}, &all); err == nil {
+		t.Fatal("accepted conflicting replay")
+	}
+	if err := ledger.add(2, engine.Batch{DroppedIterations: -1}, &all); err == nil {
+		t.Fatal("accepted negative drop counter")
+	}
+	if err := ledger.add(2, engine.Batch{DroppedIterations: 2}, &all); err == nil {
+		t.Fatal("exceeded slot limit")
+	}
+	// A single additional arrival can have its completion delivered before its HTTP sample.
+	if err := ledger.add(3, engine.Batch{Iterations: 1}, &all); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.add(2, engine.Batch{Requests: 1, Durations: []float64{4}}, &all); err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range []engine.Batch{{DroppedIterations: 1}, {Iterations: 1}, {Requests: 1, Durations: []float64{2}}} {
+		if err := ledger.add(4, extra, &all); err == nil {
+			t.Fatal("accepted work after six scheduled slots", extra)
+		}
+	}
+	if err := ledger.end(3); err != nil || !ledger.complete() {
+		t.Fatalf("invalid end: %v", err)
+	}
+	if got := all.totals(true); got.DroppedIterations == nil || *got.DroppedIterations != 5 || got.Iterations != 1 || got.Requests != 1 || ledger.dropped != 5 {
+		t.Fatalf("unexpected totals %+v", got)
 	}
 }

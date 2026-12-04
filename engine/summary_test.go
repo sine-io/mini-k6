@@ -35,3 +35,19 @@ func TestOptionsRejectUnrepresentableSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestDroppedSamplesReachSummaryAndDropOnlyBatches(t *testing.T) {
+	builtin := metrics.RegisterBuiltinMetrics(metrics.NewRegistry())
+	samples := make(chan metrics.SampleContainer, 2)
+	for _, n := range []float64{batchSize, 3} {
+		samples <- metrics.Sample{TimeSeries: metrics.TimeSeries{Metric: builtin.DroppedIterations}, Value: n}
+	}
+	close(samples)
+	var batches []Batch
+	stream := &batchStream{reportDrops: true, lastFlush: time.Now(), observe: func(b Batch) error { batches = append(batches, b); return nil }}
+	summary := summarize(samples, builtin, stream)
+	if summary.DroppedIterations != batchSize+3 || summary.HTTPRequests != 0 || len(batches) != 2 ||
+		batches[0].DroppedIterations != batchSize || batches[1].DroppedIterations != 3 {
+		t.Fatalf("summary=%+v, batches=%+v", summary, batches)
+	}
+}

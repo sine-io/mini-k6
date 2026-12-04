@@ -202,6 +202,9 @@ func (s *Store) recover() error {
 		for i := range r.Nodes {
 			n := &r.Nodes[i]
 			n.Iterations, n.Requests = 0, 0
+			if r.Plan.Executor == "constant-arrival-rate" {
+				n.DroppedIterations = new(int64)
+			}
 			nodes[n.Node] = n
 		}
 		receipts := make(map[string]int, len(nodes))
@@ -212,6 +215,9 @@ func (s *Store) recover() error {
 				receipts[node]++
 				n.Iterations += b.Batch.Iterations
 				n.Requests += b.Batch.Requests
+				if n.DroppedIterations != nil {
+					*n.DroppedIterations += b.Batch.DroppedIterations
+				}
 			}
 		})
 		if err != nil {
@@ -231,7 +237,7 @@ func (s *Store) recover() error {
 				n.Status, n.Error = "failed", "completed stream counts are inconsistent with the workload"
 			}
 		}
-		r.Status, r.Complete, r.Totals = "interrupted", false, all.totals()
+		r.Status, r.Complete, r.Totals = "interrupted", false, all.totals(r.Plan.Executor == "constant-arrival-rate")
 		rules, err := compileThresholds(r.Plan.Thresholds)
 		if err != nil {
 			return err

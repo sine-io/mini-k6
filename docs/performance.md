@@ -75,3 +75,38 @@ export TARGET_URL='http://bench-target.internal/bench' VUS=4 ITERS=20000
 - 区间跨过门槛、A/A 波动过大，或环境不满足场景条件，记为**证据不足**。记录具体原因，修正环境或预先确定新一批重复次数后复测。
 
 归档时每对一行记录场景、执行顺序、版本、VU、迭代数、服务端计数、req/s、p95、CPU 秒和 RSS。汇总表附上各指标的 B/A 比值、区间和三态结论，以便后续提交复用同一基线。
+
+## 4. 采集与计算工具
+
+在 Linux 压力机上可用 Python 3 标准库和 GNU time 执行 `tools/perf/paired.py`。A 使用官方 k6 v2.4.0 及 [原生对照脚本](../tools/perf/native.js)，B 使用本次构建的单机 mini-k6。两者都只在结束时输出摘要。以下示例中的迭代数须用预跑确定，使目标服务观察到的首末请求完成间隔至少为 30 秒。
+
+```sh
+export GOMAXPROCS=4
+python3 tools/perf/paired.py plan results-normal \
+  --native /opt/bench/k6 --mini /opt/bench/mini-k6 \
+  --fixture http://bench-target.internal:7070 \
+  --vus 4 --iterations 8000 --scenario normal --seed 42
+```
+
+`plan.json` 保存预排的 12 对顺序、机器名、内核、`GOMAXPROCS`、工作量、两个二进制 SHA256 和原生版本。另行归档候选 Git 提交、Go 版本、两台机器的 CPU 型号和资源限额、目标服务构建标识、响应延迟、服务端与网络资源读数，以及 A/A 噪声记录。
+
+根据打印的顺序，在**目标机**上为每一个样本启动一份新 fixture，使用唯一的标签。示例为第一对中的候选 B，选用可从压力机到达的测试网监听地址。
+
+```sh
+./fleet-acceptance -listen "$TARGET_LISTEN" -delay 20ms -run normal-01-B
+```
+
+然后在**压力机**执行该轮采集。可通过 `--gnu-time` 指定 GNU time 的完整路径。每轮的原始摘要、进程资源、目标服务计数和完成窗口都写入独立目录；已经存在的样本目录会保留。正确性预跑可另建目录、设 100 次迭代、目标 fixture 加 `-fail-at 100`，采集参数加 `--failures 1`。
+
+```sh
+python3 tools/perf/paired.py collect results-normal 1 B --run-id normal-01-B
+```
+
+结束本轮 fixture，按计划顺序在新 fixture 上收齐 24 次采样，再计算该场景的数值门槛。容量场景另建目录并传入 `--scenario capacity`，选择瞬时返回的小响应和预跑确定的 VU 档位。
+
+```sh
+python3 tools/perf/paired.py compare results-normal > normal-gates.json
+python3 tools/perf/paired.py compare results-capacity > capacity-gates.json
+```
+
+工具会拒绝缺失样本、请求数不符、复用标签、顺序不符及过短的正式轮次。常规负载任意一对的吞吐差超过 5%，该组 p95 的数值结论记为 `inconclusive`。正式报告结合数值门槛与 A/A、独占机器和目标服务余量记录，按第三节判定。两台 `flowers` 的端到端功能验证及中心端上报开销另见[双节点验收](distributed-acceptance.md)。

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sine-io/mini-k6/cmd/internal/loadflags"
 	"github.com/sine-io/mini-k6/internal/fleet"
 )
 
@@ -37,6 +38,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	var id, nodes string
 	var plan fleet.Plan
+	var workload loadflags.Flags
 	sun := flags.String("sun", "http://127.0.0.1:9080", "sun origin")
 	switch action {
 	case "run":
@@ -52,13 +54,9 @@ func run(ctx context.Context, args []string) error {
 			return nil
 		})
 		flags.StringVar(&nodes, "nodes", "", "comma-separated registered nodes")
-		flags.StringVar(&plan.Executor, "executor", "", "load model: shared-iterations (default) or constant-vus")
+		workload.Register(flags, 0)
 		flags.StringVar(&plan.Scenario, "scenario", "", "HTTP scenario configured on every selected worker (default: worker target)")
 		flags.StringVar(&plan.ScenarioVersion, "scenario-version", "", "required version of the named HTTP scenario")
-		flags.Int64Var(&plan.VUs, "vus", 1, "global VU count")
-		flags.Int64Var(&plan.Iterations, "iterations", 1, "global iteration count for shared-iterations")
-		flags.StringVar(&plan.Duration, "duration", "", "constant-vus run duration, e.g. 30s or 2m")
-		flags.Int64Var(&plan.MaxIterations, "max-iterations", 0, "global iteration ceiling for constant-vus (default: coordinator selects)")
 	case "status", "cancel":
 		flags.StringVar(&id, "id", "", "run ID")
 	default:
@@ -71,13 +69,16 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("unexpected positional argument")
 	}
 	if action == "run" {
-		if plan.Executor == "constant-vus" {
-			var iterationsSet bool
-			flags.Visit(func(f *flag.Flag) { iterationsSet = iterationsSet || f.Name == "iterations" })
-			if iterationsSet {
-				return errors.New("--iterations applies to shared-iterations; use --duration with constant-vus")
-			}
-			plan.Iterations = 0
+		if err := workload.Resolve(flags); err != nil {
+			return err
+		}
+		plan.Executor, plan.VUs, plan.Iterations, plan.MaxIterations = workload.Executor, workload.VUs, workload.Iterations, workload.MaxIterations
+		if workload.Duration != 0 {
+			plan.Duration = workload.Duration.String()
+		}
+		if workload.TimeUnit > 0 {
+			plan.Rate, plan.TimeUnit = workload.Rate, workload.TimeUnit.String()
+			plan.PreAllocatedVUs, plan.MaxVUs = workload.PreAllocatedVUs, workload.MaxVUs
 		}
 		if nodes == "" {
 			return errors.New("--nodes is required")

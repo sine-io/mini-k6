@@ -100,3 +100,25 @@ func TestInvalidThresholdsFailDuringCompilation(t *testing.T) {
 		t.Errorf("empty plan thresholds = %v, %v", rules, err)
 	}
 }
+
+func TestDropCountThresholdUsesZeroAndRequiresCompletedRun(t *testing.T) {
+	rules, err := compileThresholds(map[string][]string{metrics.DroppedIterationsName: {"count==0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all aggregate
+	status := func(completed bool) string { return evaluateThresholds(rules, &all, completed)[0].Status }
+	if got := status(true); got != "passed" {
+		t.Fatal("zero drops:", got)
+	}
+	all.merge(engine.Batch{DroppedIterations: 2})
+	if got := status(true); got != "failed" {
+		t.Fatal("two drops:", got)
+	}
+	if got := status(false); got != "not_evaluated" {
+		t.Fatal("partial run:", got)
+	}
+	if _, err := compileThresholds(map[string][]string{metrics.DroppedIterationsName: {"rate<1"}}); err == nil {
+		t.Fatal("accepted unsupported elapsed-time threshold")
+	}
+}

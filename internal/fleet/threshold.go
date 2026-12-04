@@ -35,7 +35,7 @@ func compileThresholds(rules map[string][]string) ([]thresholdRule, error) {
 	var compiled []thresholdRule
 	total := 0
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
-		if name != metrics.HTTPReqDurationName && name != metrics.HTTPReqFailedName {
+		if name != metrics.HTTPReqDurationName && name != metrics.HTTPReqFailedName && name != metrics.DroppedIterationsName {
 			return nil, fmt.Errorf("unsupported global threshold metric %q", name)
 		}
 		expressions := rules[name]
@@ -46,6 +46,9 @@ func compileThresholds(rules map[string][]string) ([]thresholdRule, error) {
 			return nil, fmt.Errorf("at most %d threshold expressions are allowed", maxThresholdExpressions)
 		}
 		for _, src := range expressions {
+			if name == metrics.DroppedIterationsName && !strings.HasPrefix(strings.TrimSpace(src), "count") {
+				return nil, fmt.Errorf("%s supports count thresholds", name)
+			}
 			if len(src) > maxThresholdExpressionBytes {
 				return nil, fmt.Errorf("threshold expression exceeds %d bytes for %s", maxThresholdExpressionBytes, name)
 			}
@@ -82,12 +85,16 @@ func evaluateThresholds(rules []thresholdRule, all *aggregate, completed bool) [
 	for i := range rules {
 		rule := &rules[i]
 		var sink metrics.Sink = &all.durations
-		if rule.metric == metrics.HTTPReqFailedName {
+		switch rule.metric {
+		case metrics.HTTPReqFailedName:
 			sink = &all.failures
+		case metrics.DroppedIterationsName:
+			sink = &all.dropped
 		}
-		evaluated := completed && !sink.IsEmpty()
+		// Zero missed slots is a measured count once all arrival streams complete.
+		evaluated := completed && (rule.metric == metrics.DroppedIterationsName || !sink.IsEmpty())
 		if evaluated {
-			// Both supported sinks are independent of elapsed run duration.
+			// Supported aggregations are independent of elapsed run duration.
 			_, err := rule.checks.Run(sink, 0)
 			evaluated = err == nil
 		}

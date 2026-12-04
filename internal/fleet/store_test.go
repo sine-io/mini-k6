@@ -176,3 +176,36 @@ func TestTimedRunRecoveryChecksStreamAndActualCounts(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteRestartRebuildsDropOnlyBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "arrival.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{Executor: "constant-arrival-rate", Nodes: []string{"a"}, Thresholds: map[string][]string{"dropped_iterations": {"count==0"}}}
+	r := Report{ID: "arrival", Status: "running", Plan: plan, CreatedAt: time.Now(), Nodes: []NodeReport{{Node: "a", DroppedIterations: new(int64(99))}}}
+	if err := store.begin(plan, r); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.add(r.ID, "a", 1, engine.Batch{DroppedIterations: 8}, r.CreatedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	got, err := store.report(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "interrupted" || got.Complete || got.Totals.DroppedIterations == nil || *got.Totals.DroppedIterations != 8 || got.Totals.Requests != 0 || got.Nodes[0].DroppedIterations == nil || *got.Nodes[0].DroppedIterations != 8 || got.Thresholds[0].Status != "not_evaluated" {
+		t.Fatalf("recovered report: %+v", got)
+	}
+}

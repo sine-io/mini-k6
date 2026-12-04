@@ -1,10 +1,10 @@
 # mini-k6
 
-mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。虚拟用户（VU）可共同完成指定的总迭代数，也可按固定并发运行指定时长。每次迭代执行一个 GET 或 POST。可运行单机 CLI，在 Go 程序中调用 `engine.Run(ctx, opts)`，或由 `sun` 把一次运行分给多个 `flowers` 节点。
+mini-k6 是从 Grafana k6 v2.4.0 抽出的纯 Go HTTP 压测引擎。引擎支持共享迭代、固定并发运行指定时长，以及按指定速率启动迭代。每次迭代执行一个 GET 或 POST。可运行单机 CLI，在 Go 程序中调用 `engine.Run(ctx, opts)`，或由 `sun` 把一次运行分给多个 `flowers` 节点。
 
 [Linux/amd64 二进制与校验和](https://github.com/sine-io/mini-k6/releases/tag/v0.1.1) · [上游代码与许可证](NOTICE.md)
 
-已发布的 v0.1.1 提供单机引擎。当前 `main` 支持命名 HTTP 场景、双节点定时执行、Web 控制台、SQLite 历史、全局阈值和离线 HTML 报告。真实双机和原生 k6 性能验收仍在跟踪。[运行 4 VU、30 秒的 JSON POST](docs/mvp-4.md) · [MVP 3 使用说明](docs/mvp-3.md) · [双机验收进度](https://github.com/sine-io/mini-k6/issues/5)
+已发布的 v0.1.1 提供单机引擎。当前 `main` 支持固定到达率和丢弃迭代统计、命名 HTTP 场景、双节点定时执行、Web 控制台、SQLite 历史、全局阈值和离线 HTML 报告。真实双机和原生 k6 性能验收仍在跟踪。[运行双节点 20 次/秒的 JSON POST](docs/mvp-5.md) · [固定并发与命名场景](docs/mvp-4.md) · [MVP 3 使用说明](docs/mvp-3.md) · [双机验收进度](https://github.com/sine-io/mini-k6/issues/5)
 
 ## 构建与运行
 
@@ -59,6 +59,7 @@ CGO_ENABLED=0 go build -trimpath -o flowers ./cmd/flowers
 | --- | --- |
 | [压测平台架构](docs/platform-architecture.md) | 中心端 sun、压力节点 flowers、双节点数据流及完整平台蓝图 |
 | [压测引擎架构](docs/engine-architecture.md) | Go VU 生命周期、原版执行分片、HTTP 与迭代采样、取消与收尾 |
+| [固定到达率与丢弃迭代](docs/mvp-5.md) | 两节点的全场启动速率、VU 容量、丢弃计数和阈值验收 |
 | [定时负载与命名 HTTP 场景](docs/mvp-4.md) | 节点配置、命令行与 Web 提交、30 秒 POST 的独立计数验收 |
 | [双节点功能验收](docs/distributed-acceptance.md) | 部署命令、服务端独立计数、失联演练和结果上报开销 |
 | [MVP 性能验收](docs/performance.md) | 对照原生 k6 的工作负载、测量方法、判定门槛和复测条件 |

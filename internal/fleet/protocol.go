@@ -13,6 +13,10 @@ const MaxVUs = 64
 const maxPlanDuration = 10 * time.Minute
 
 type Plan struct {
+	Rate            int64               `json:"rate,omitempty"`
+	TimeUnit        string              `json:"time_unit,omitempty"`
+	PreAllocatedVUs int64               `json:"pre_allocated_vus,omitempty"`
+	MaxVUs          int64               `json:"max_vus,omitempty"`
 	Executor        string              `json:"executor,omitempty"`
 	Duration        string              `json:"duration,omitempty"`
 	Scenario        string              `json:"scenario,omitempty"`
@@ -20,7 +24,7 @@ type Plan struct {
 	MaxIterations   int64               `json:"max_iterations,omitempty"`
 	Thresholds      map[string][]string `json:"thresholds,omitempty"`
 	Nodes           []string            `json:"nodes"`
-	VUs             int64               `json:"vus"`
+	VUs             int64               `json:"vus,omitempty"`
 	Iterations      int64               `json:"iterations,omitempty"`
 }
 
@@ -43,6 +47,10 @@ type Poll struct {
 }
 
 type Command struct {
+	Rate                int64        `json:"rate,omitempty"`
+	TimeUnit            string       `json:"time_unit,omitempty"`
+	PreAllocatedVUs     int64        `json:"pre_allocated_vus,omitempty"`
+	MaxVUs              int64        `json:"max_vus,omitempty"`
 	Executor            string       `json:"executor,omitempty"`
 	Duration            string       `json:"duration,omitempty"`
 	Scenario            string       `json:"scenario,omitempty"`
@@ -72,15 +80,17 @@ type End struct {
 }
 
 type Totals struct {
-	Iterations  int64    `json:"iterations"`
-	Requests    int64    `json:"http_reqs"`
-	Failures    int64    `json:"failed_requests"`
-	RateSamples int64    `json:"rate_samples"`
-	FailureRate *float64 `json:"http_req_failed"`
-	P95         *float64 `json:"http_req_duration_p95_ms"`
+	DroppedIterations *int64   `json:"dropped_iterations,omitempty"`
+	Iterations        int64    `json:"iterations"`
+	Requests          int64    `json:"http_reqs"`
+	Failures          int64    `json:"failed_requests"`
+	RateSamples       int64    `json:"rate_samples"`
+	FailureRate       *float64 `json:"http_req_failed"`
+	P95               *float64 `json:"http_req_duration_p95_ms"`
 }
 
 type NodeReport struct {
+	DroppedIterations  *int64    `json:"dropped_iterations,omitempty"`
 	AllocatedVUs       *int64    `json:"allocated_vus,omitempty"`
 	LastSeq            *int      `json:"last_seq,omitempty"` // declared by this shard when it ends
 	Iterations         int64     `json:"iterations"`

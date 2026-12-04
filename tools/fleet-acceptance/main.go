@@ -17,14 +17,15 @@ import (
 )
 
 type counters struct {
-	Run         string           `json:"run"`
-	Requests    int64            `json:"completed_requests"`
-	Failures    int64            `json:"responses_503"`
-	Invalid     int64            `json:"invalid_requests"`
-	PeakActive  int64            `json:"peak_concurrent_requests"`
-	WriteErrors int64            `json:"write_errors"`
-	ByPeer      map[string]int64 `json:"requests_by_peer"`
-	WindowNS    int64            `json:"completion_window_ns"`
+	Run            string           `json:"run"`
+	Requests       int64            `json:"completed_requests"`
+	Failures       int64            `json:"responses_503"`
+	Invalid        int64            `json:"invalid_requests"`
+	PeakActive     int64            `json:"peak_concurrent_requests"`
+	WriteErrors    int64            `json:"write_errors"`
+	ByPeer         map[string]int64 `json:"requests_by_peer"`
+	StartsBySecond []int64          `json:"request_starts_by_second,omitempty"`
+	WindowNS       int64            `json:"completion_window_ns"`
 }
 
 func main() {
@@ -33,17 +34,22 @@ func main() {
 	failAt := flag.Int64("fail-at", 0, "return 503 on this request number (0 disables)")
 	delay := flag.Duration("delay", 0, "fixed response delay")
 	checkout := flag.Bool("checkout", false, "serve /checkout and validate the MVP4 JSON POST")
+	startBuckets := flag.Int("start-buckets", 0, "count request arrivals in this many one-second buckets from the first valid checkout POST")
 	flag.Parse()
 	if *failAt < 0 || *delay < 0 || flag.NArg() > 0 {
 		fmt.Fprintln(os.Stderr, "expected nonnegative delay and request number, with no positional arguments")
 		os.Exit(2)
 	}
 
+	if *startBuckets < 0 || *startBuckets > 600 || (*startBuckets > 0 && !*checkout) {
+		fmt.Fprintln(os.Stderr, "start-buckets requires checkout and must be in 0..600")
+		os.Exit(2)
+	}
 	var received atomic.Int64
 	var mutex sync.Mutex
-	var first time.Time
+	var first, firstStart time.Time
 	var active int64
-	data := counters{Run: *run, ByPeer: make(map[string]int64)}
+	data := counters{Run: *run, ByPeer: make(map[string]int64), StartsBySecond: make([]int64, *startBuckets)}
 	mux := http.NewServeMux()
 	route := "GET /bench"
 	if *checkout {
@@ -60,6 +66,16 @@ func main() {
 		id := received.Add(1)
 		if *checkout {
 			mutex.Lock()
+			if len(data.StartsBySecond) > 0 {
+				now := time.Now()
+				if firstStart.IsZero() {
+					firstStart = now
+				}
+				second := int(now.Sub(firstStart) / time.Second)
+				if second < len(data.StartsBySecond) {
+					data.StartsBySecond[second]++
+				}
+			}
 			active++
 			data.PeakActive = max(active, data.PeakActive)
 			mutex.Unlock()

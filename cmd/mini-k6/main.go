@@ -11,13 +11,17 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/sine-io/mini-k6/cmd/internal/loadflags"
 	"github.com/sine-io/mini-k6/engine"
 	"github.com/sine-io/mini-k6/metrics"
 )
 
-const usage = "usage: mini-k6 run --url URL [--vus N] [--iterations N | --executor constant-vus --duration D [--max-iterations N]]"
+const usage = "usage: mini-k6 run --url URL [--executor shared-iterations|constant-vus|constant-arrival-rate] [load flags]; use mini-k6 run --help for flags"
 
 type report struct {
+	Rate              int64    `json:"rate,omitempty"`
+	TimeUnit          string   `json:"time_unit,omitempty"`
+	DroppedIterations int64    `json:"dropped_iterations"`
 	Status            string   `json:"status"`
 	Iterations        int64    `json:"iterations"`
 	HTTPRequests      int64    `json:"http_reqs"`
@@ -42,15 +46,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	var opts engine.Options
+	var workload loadflags.Flags
 	flags := flag.NewFlagSet("mini-k6 run", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	flags.StringVar(&opts.URL, "url", "", "HTTP(S) URL to request")
-	flags.Int64Var(&opts.VUs, "vus", 1, "number of concurrent virtual users")
-	flags.StringVar(&opts.Executor, "executor", "shared-iterations", "shared-iterations or constant-vus")
-	iterations := flags.Int64("iterations", 1, "total shared iterations")
-	flags.DurationVar(&opts.Duration, "duration", 0, "active duration for constant-vus")
-	budget := flags.Int64("max-iterations", 10_000, "maximum requests for constant-vus")
+	target := flags.String("url", "", "HTTP(S) URL to request")
+	workload.Register(flags, 10_000)
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -62,33 +62,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	timed := opts.Executor == "constant-vus"
-	var invalidFlag string
-	flags.Visit(func(f *flag.Flag) {
-		if (timed && f.Name == "iterations") || (!timed && (f.Name == "max-iterations" || f.Name == "duration")) {
-			invalidFlag = f.Name
-		}
-	})
-	if invalidFlag != "" {
-		fmt.Fprintf(stderr, "--%s is incompatible with executor %s\n", invalidFlag, opts.Executor)
+	if err := workload.Resolve(flags); err != nil {
+		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	if timed {
-		opts.MaxIterations = *budget
-	} else {
-		opts.Iterations = *iterations
+	opts := engine.Options{
+		URL: *target, Executor: workload.Executor, VUs: workload.VUs, Iterations: workload.Iterations,
+		Duration: workload.Duration, MaxIterations: workload.MaxIterations, Rate: workload.Rate,
+		TimeUnit: workload.TimeUnit, PreAllocatedVUs: workload.PreAllocatedVUs, MaxVUs: workload.MaxVUs,
 	}
-
 	summary, err := engine.Run(ctx, opts)
 	if errors.Is(err, engine.ErrInvalidOptions) {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
 	result := report{
-		Status:         "completed",
-		Iterations:     summary.Iterations,
-		HTTPRequests:   summary.HTTPRequests,
-		FailedRequests: summary.FailedRequests,
+		Status:            "completed",
+		Iterations:        summary.Iterations,
+		DroppedIterations: summary.DroppedIterations,
+		HTTPRequests:      summary.HTTPRequests,
+		FailedRequests:    summary.FailedRequests,
+	}
+	if workload.TimeUnit > 0 {
+		result.Rate, result.TimeUnit = workload.Rate, workload.TimeUnit.String()
 	}
 	if summary.HTTPRequests > 0 {
 		rate := float64(summary.FailedRequests) / float64(summary.HTTPRequests)
